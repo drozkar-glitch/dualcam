@@ -15,7 +15,6 @@ import android.graphics.Paint
 import android.graphics.Path as AndroidPath
 import android.graphics.RectF
 import android.graphics.Shader
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -30,28 +29,34 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ConcurrentCamera
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
-import java.io.File
-import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +107,12 @@ private class AndroidDualCamController(
     override var runMode by mutableStateOf(CameraRunMode.INITIALIZING)
     override var currentZoomRatio by mutableStateOf(1f)
     override var maxSupportedZoom by mutableStateOf(5f)
+    override var hasCapturedPhoto by mutableStateOf(false)
+    override var isInAppPreviewOpen by mutableStateOf(false)
+
+    var lastPreviewBitmap by mutableStateOf<Bitmap?>(null)
+        private set
+    private var lastSavedUri: Uri? = null
 
     val backPreviewView = PreviewView(context).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -142,6 +153,86 @@ private class AndroidDualCamController(
     override fun setZoom(ratio: Float) {
         desiredZoomRatio = ratio
         applyZoomToBackCamera()
+    }
+
+    override fun focusAt(normX: Float, normY: Float) {
+        val cam = backCamera ?: return
+        val clampedX = normX.coerceIn(0f, 1f)
+        val clampedY = normY.coerceIn(0f, 1f)
+        runCatching {
+            val viewW = backPreviewView.width.toFloat()
+            val viewH = backPreviewView.height.toFloat()
+            val point = if (viewW > 1f && viewH > 1f) {
+                backPreviewView.meteringPointFactory.createPoint(
+                    clampedX * viewW,
+                    clampedY * viewH
+                )
+            } else {
+                SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(clampedX, clampedY)
+            }
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            cam.cameraControl.startFocusAndMetering(action)
+        }
+    }
+
+    override fun openGallery(): String? {
+        val savedUri = lastSavedUri
+        if (savedUri != null) {
+            val viewPhotoIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(savedUri, "image/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(viewPhotoIntent) }.isSuccess) {
+                return null
+            }
+        }
+
+        val galleryCategoryIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_APP_GALLERY)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(galleryCategoryIntent) }.isSuccess) {
+            return null
+        }
+
+        val mediaBucketIntent = Intent(
+            Intent.ACTION_VIEW,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(mediaBucketIntent) }.isSuccess) {
+            return null
+        }
+
+        if (lastPreviewBitmap != null) {
+            isInAppPreviewOpen = true
+            return null
+        }
+
+        return "Galerie není v zařízení dostupná"
+    }
+
+    override fun closeInAppPreview() {
+        isInAppPreviewOpen = false
+    }
+
+    override fun shareLastPhoto() {
+        val uri = lastSavedUri ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Sdílet snímek").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(chooser) }
     }
 
     private fun applyZoomToBackCamera() {
@@ -216,7 +307,6 @@ private class AndroidDualCamController(
             if (boundSafe) return
         }
 
-        // Záložní sekvenční režim pro zařízení bez souběžného ISP
         val hasBack = runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false)
         if (hasBack) {
             val boundSingle = tryBindSingleBack(provider, owner, rotation, viewPort)
@@ -345,6 +435,15 @@ private class AndroidDualCamController(
         }.getOrDefault(false)
     }
 
+    private suspend fun recordSavedPhoto(composed: Bitmap, savedUri: Uri) {
+        val thumb = createDownscaledPreview(composed)
+        withContext(Dispatchers.Main) {
+            lastSavedUri = savedUri
+            lastPreviewBitmap = thumb
+            hasCapturedPhoto = true
+        }
+    }
+
     override suspend fun capturePhoto(spec: PipPlacementSpec): CaptureOutcome {
         return when (runMode) {
             CameraRunMode.CONCURRENT_DUAL -> captureConcurrent(spec)
@@ -376,12 +475,13 @@ private class AndroidDualCamController(
             backBmp.recycle()
             frontBmp.recycle()
 
-            val saved = saveBitmapToGallery(context, composed)
-            composed.recycle()
-
-            if (saved) {
+            val savedUri = saveBitmapToGallery(context, composed)
+            if (savedUri != null) {
+                recordSavedPhoto(composed, savedUri)
+                composed.recycle()
                 CaptureOutcome(true, "Uloženo do galerie")
             } else {
+                composed.recycle()
                 CaptureOutcome(false, "Uložení snímku selhalo")
             }
         }
@@ -432,11 +532,13 @@ private class AndroidDualCamController(
             val composed = composeDualBitmap(backBmp, frontBmp, spec)
             backBmp.recycle()
             frontBmp.recycle()
-            val saved = saveBitmapToGallery(context, composed)
-            composed.recycle()
-            if (saved) {
+            val savedUri = saveBitmapToGallery(context, composed)
+            if (savedUri != null) {
+                recordSavedPhoto(composed, savedUri)
+                composed.recycle()
                 CaptureOutcome(true, "Uloženo do galerie")
             } else {
+                composed.recycle()
                 CaptureOutcome(false, "Uložení snímku selhalo")
             }
         }
@@ -449,11 +551,13 @@ private class AndroidDualCamController(
             val composed = composeDualBitmap(backBmp, frontBmp, spec)
             backBmp.recycle()
             frontBmp.recycle()
-            val saved = saveBitmapToGallery(context, composed)
-            composed.recycle()
-            if (saved) {
+            val savedUri = saveBitmapToGallery(context, composed)
+            if (savedUri != null) {
+                recordSavedPhoto(composed, savedUri)
+                composed.recycle()
                 CaptureOutcome(true, "Ukázkový snímek uložen")
             } else {
+                composed.recycle()
                 CaptureOutcome(false, "Uložení snímku selhalo")
             }
         }
@@ -547,6 +651,37 @@ actual fun DualCamFrontPreview(
     } else {
         SimulatedCameraBackdrop(isFront = true, modifier = modifier)
     }
+}
+
+@Composable
+actual fun DualCamLastPhotoPreview(
+    controller: DualCamController,
+    modifier: Modifier
+) {
+    val androidCtrl = controller as? AndroidDualCamController
+    val bmp = androidCtrl?.lastPreviewBitmap
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Poslední vyfocený snímek",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.matchParentSize()
+            )
+        }
+    }
+}
+
+private fun createDownscaledPreview(source: Bitmap): Bitmap {
+    val maxSide = 1280f
+    val longest = maxOf(source.width, source.height).toFloat().coerceAtLeast(1f)
+    if (longest <= maxSide) {
+        return source.copy(Bitmap.Config.ARGB_8888, false)
+    }
+    val scale = maxSide / longest
+    val w = (source.width * scale).roundToInt().coerceAtLeast(1)
+    val h = (source.height * scale).roundToInt().coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(source, w, h, true)
 }
 
 private suspend fun takeBitmapFromCapture(
@@ -714,9 +849,10 @@ private fun createSyntheticSampleBitmap(isFront: Boolean, isPortrait: Boolean): 
     return bmp
 }
 
-private fun saveBitmapToGallery(context: Context, bmp: Bitmap): Boolean {
+private fun saveBitmapToGallery(context: Context, bmp: Bitmap): Uri? {
     val fileName = "DualCam_${System.currentTimeMillis()}.jpg"
     return runCatching {
+        val resolver = context.contentResolver
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -724,34 +860,33 @@ private fun saveBitmapToGallery(context: Context, bmp: Bitmap): Boolean {
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DualCam")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
             val ok = resolver.openOutputStream(uri)?.use { stream ->
                 bmp.compress(Bitmap.CompressFormat.JPEG, 96, stream)
             } ?: false
+            if (!ok) {
+                resolver.delete(uri, null, null)
+                return null
+            }
             val doneValues = ContentValues().apply {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
             }
             resolver.update(uri, doneValues, null, null)
-            ok
+            uri
         } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "DualCam"
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
-            val ok = FileOutputStream(outFile).use { stream ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 96, stream)
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             }
-            MediaScannerConnection.scanFile(
-                context,
-                arrayOf(outFile.absolutePath),
-                arrayOf("image/jpeg"),
-                null
-            )
-            ok
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            val ok = resolver.openOutputStream(uri)?.use { stream ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 96, stream)
+            } ?: false
+            if (!ok) {
+                resolver.delete(uri, null, null)
+                return null
+            }
+            uri
         }
-    }.getOrDefault(false)
+    }.getOrNull()
 }

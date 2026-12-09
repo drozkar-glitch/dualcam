@@ -1,12 +1,15 @@
 package cz.mares.dualcam
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -18,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +97,9 @@ private fun DualCamViewfinderLayout(
     var statusToastText by remember { mutableStateOf<String?>(null) }
     var statusToastTick by remember { mutableStateOf(0) }
 
+    var focusPointNorm by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    var focusTick by remember { mutableStateOf(0) }
+
     val currentShape = PipShapeType.entries[shapeOrdinal.coerceIn(0, PipShapeType.entries.lastIndex)]
     val targetRatio = if (isPortrait) 9f / 16f else 16f / 9f
 
@@ -103,9 +110,21 @@ private fun DualCamViewfinderLayout(
         }
     }
 
+    LaunchedEffect(focusTick) {
+        if (focusPointNorm != null) {
+            delay(1100)
+            focusPointNorm = null
+        }
+    }
+
     LaunchedEffect(controller, zoomIdx) {
         controller?.setZoom(zoomPresets[zoomIdx.coerceIn(0, zoomPresets.lastIndex)])
     }
+
+    val focusScale by animateFloatAsState(
+        targetValue = if (focusPointNorm != null) 1f else 1.26f,
+        animationSpec = tween(durationMillis = 220)
+    )
 
     BoxWithConstraints(
         modifier = Modifier
@@ -137,6 +156,7 @@ private fun DualCamViewfinderLayout(
         val vfHeightPx = with(density) { vfHeight.toPx() }.coerceAtLeast(1f)
         val pipWidthPx = with(density) { pipWidthDp.toPx() }.coerceAtLeast(1f)
         val pipHeightPx = with(density) { pipHeightDp.toPx() }.coerceAtLeast(1f)
+        val reticleSizePx = with(density) { 56.dp.toPx() }
 
         val maxTravelXPx = (vfWidthPx - pipWidthPx).coerceAtLeast(1f)
         val maxTravelYPx = (vfHeightPx - pipHeightPx).coerceAtLeast(1f)
@@ -146,12 +166,29 @@ private fun DualCamViewfinderLayout(
 
         val latestTravelX by rememberUpdatedState(maxTravelXPx)
         val latestTravelY by rememberUpdatedState(maxTravelYPx)
+        val latestVfW by rememberUpdatedState(vfWidthPx)
+        val latestVfH by rememberUpdatedState(vfHeightPx)
+
+        val showToast: (String) -> Unit = { msg ->
+            statusToastText = msg
+            statusToastTick++
+        }
+
+        val triggerOpenGallery: () -> Unit = {
+            if (controller == null) {
+                showToast("Otevírání galerie")
+            } else {
+                val infoMsg = controller.openGallery()
+                if (infoMsg != null) {
+                    showToast(infoMsg)
+                }
+            }
+        }
 
         val triggerCapture: () -> Unit = {
             if (!isCapturing) {
                 if (controller == null) {
-                    statusToastText = "Uloženo do galerie"
-                    statusToastTick++
+                    showToast("Uloženo do galerie")
                 } else {
                     isCapturing = true
                     val spec = PipPlacementSpec(
@@ -171,14 +208,13 @@ private fun DualCamViewfinderLayout(
                     scope.launch {
                         val outcome = controller.capturePhoto(spec)
                         isCapturing = false
-                        statusToastText = outcome.message
-                        statusToastTick++
+                        showToast(outcome.message)
                     }
                 }
             }
         }
 
-        // HLEDÁČEK S OBĚMA KAMERAMI (levý horní roh je zcela volný pro PiP výřez)
+        // HLEDÁČEK S OBĚMA KAMERAMI A KLEPNUTÍM PRO ZAOSTŘENÍ (levý horní roh zcela volný)
         Box(
             modifier = Modifier
                 .size(vfWidth, vfHeight)
@@ -197,6 +233,39 @@ private fun DualCamViewfinderLayout(
                 DualCamBackPreview(
                     controller = controller,
                     modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // Vrstva pro zaostření a měření expozice klepnutím (Tap-to-Focus)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(controller) {
+                        detectTapGestures { tapOffset ->
+                            val normX = (tapOffset.x / latestVfW).coerceIn(0f, 1f)
+                            val normY = (tapOffset.y / latestVfH).coerceIn(0f, 1f)
+                            controller?.focusAt(normX, normY)
+                            focusPointNorm = normX to normY
+                            focusTick++
+                        }
+                    }
+            )
+
+            // Animovaný zaostřovací terčík v místě dotyku
+            val activeFocus = focusPointNorm
+            if (activeFocus != null) {
+                val fx = (activeFocus.first * vfWidthPx - reticleSizePx * 0.5f)
+                    .coerceIn(4f, (vfWidthPx - reticleSizePx - 4f).coerceAtLeast(4f))
+                val fy = (activeFocus.second * vfHeightPx - reticleSizePx * 0.5f)
+                    .coerceIn(4f, (vfHeightPx - reticleSizePx - 4f).coerceAtLeast(4f))
+                FocusReticleVector(
+                    modifier = Modifier
+                        .offset { IntOffset(fx.roundToInt(), fy.roundToInt()) }
+                        .size(56.dp)
+                        .graphicsLayer {
+                            scaleX = focusScale
+                            scaleY = focusScale
+                        }
                 )
             }
 
@@ -228,7 +297,7 @@ private fun DualCamViewfinderLayout(
                     )
                 }
 
-                // Dotyková vrstva nad nativním náhledem zajistí spolehlivý posun na Androidu i iOS
+                // Dotyková vrstva nad PiP náhledem pro plynulý posun bez spuštění ostření pod ním
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -243,7 +312,7 @@ private fun DualCamViewfinderLayout(
             }
         }
 
-        // NEBLOKUJÍCÍ OZNÁMENÍ PO VYFOCENÍ (bez potvrzovacího okna)
+        // NEBLOKUJÍCÍ OZNÁMENÍ (bez potvrzovacího okna po vyfocení)
         AnimatedVisibility(
             visible = statusToastText != null,
             enter = fadeIn(),
@@ -271,20 +340,38 @@ private fun DualCamViewfinderLayout(
         // PLOVOUCÍ MINIMALISTICKÉ OVLÁDÁNÍ (>= 48.dp dotykové plochy)
         val requestedZoom = zoomPresets[zoomIdx.coerceIn(0, zoomPresets.lastIndex)]
         val zoomLabel = "${requestedZoom.roundToInt()}x"
+        val hasPhotoBadge = controller?.hasCapturedPhoto == true
 
         if (isPortrait) {
-            // V režimu na výšku je Info vpravo nahoře -> levý horní roh je zcela volný
-            FloatingCircleButton(
-                onClick = { showInfoDialog = true },
+            // Vpravo nahoře: Galerie + Info (levý horní roh zůstává 100% volný pro PiP)
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 12.dp, end = 12.dp),
-                sizeDp = 48
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                InfoVectorIcon(
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(22.dp)
-                )
+                FloatingCircleButton(
+                    onClick = triggerOpenGallery,
+                    sizeDp = 48
+                ) {
+                    GalleryVectorIcon(
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        hasBadge = hasPhotoBadge,
+                        badgeColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                FloatingCircleButton(
+                    onClick = { showInfoDialog = true },
+                    sizeDp = 48
+                ) {
+                    InfoVectorIcon(
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
 
             Row(
@@ -308,6 +395,7 @@ private fun DualCamViewfinderLayout(
 
                 ShutterFloatingButton(
                     isCapturing = isCapturing,
+                    sizeDp = 74,
                     onClick = triggerCapture
                 )
 
@@ -324,44 +412,60 @@ private fun DualCamViewfinderLayout(
                 }
             }
         } else {
-            // V režimu na šířku jsou všechny prvky v pravém sloupci -> levá strana i levý horní roh jsou 100% volné
+            // V režimu na šířku: Info u pravého horního okraje a 4 akční tlačítka v pravém sloupci
+            FloatingCircleButton(
+                onClick = { showInfoDialog = true },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 12.dp, end = 74.dp),
+                sizeDp = 48
+            ) {
+                InfoVectorIcon(
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .padding(end = 14.dp, top = 12.dp, bottom = 12.dp)
+                    .padding(end = 14.dp, top = 8.dp, bottom = 8.dp)
                     .fillMaxHeight(),
                 verticalArrangement = Arrangement.SpaceEvenly,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 FloatingCircleButton(
-                    onClick = { showInfoDialog = true },
+                    onClick = triggerOpenGallery,
                     sizeDp = 48
                 ) {
-                    InfoVectorIcon(
+                    GalleryVectorIcon(
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(21.dp)
+                        hasBadge = hasPhotoBadge,
+                        badgeColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
 
                 FloatingCircleButton(
                     onClick = { shapeOrdinal = currentShape.next().ordinal },
-                    sizeDp = 52
+                    sizeDp = 50
                 ) {
                     ShapeVectorIcon(
                         shape = currentShape,
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(23.dp)
                     )
                 }
 
                 ShutterFloatingButton(
                     isCapturing = isCapturing,
+                    sizeDp = 68,
                     onClick = triggerCapture
                 )
 
                 FloatingCircleButton(
                     onClick = { zoomIdx = (zoomIdx + 1) % zoomPresets.size },
-                    sizeDp = 52
+                    sizeDp = 50
                 ) {
                     Text(
                         text = zoomLabel,
@@ -372,6 +476,11 @@ private fun DualCamViewfinderLayout(
                 }
             }
         }
+
+        // Vestavěný prohlížeč posledního snímku (využitý na iOS po ručním klepnutí na ikonu Galerie)
+        if (controller != null && controller.isInAppPreviewOpen) {
+            InAppLastPhotoOverlay(controller = controller)
+        }
     }
 
     if (showInfoDialog) {
@@ -380,6 +489,60 @@ private fun DualCamViewfinderLayout(
             currentShape = currentShape,
             onDismiss = { showInfoDialog = false }
         )
+    }
+}
+
+@Composable
+private fun InAppLastPhotoOverlay(controller: DualCamController) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xF2080C14))
+            .clickable(enabled = true, onClick = {})
+    ) {
+        DualCamLastPhotoPreview(
+            controller = controller,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 72.dp)
+        )
+
+        Text(
+            text = "Poslední vyfocený snímek",
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 15.sp,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 20.dp, top = 22.dp)
+        )
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 12.dp, end = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            FloatingCircleButton(
+                onClick = { controller.shareLastPhoto() },
+                sizeDp = 48
+            ) {
+                ShareVectorIcon(
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+
+            FloatingCircleButton(
+                onClick = { controller.closeInAppPreview() },
+                sizeDp = 48
+            ) {
+                CloseVectorIcon(
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+        }
     }
 }
 
@@ -418,11 +581,12 @@ private fun FloatingCircleButton(
 @Composable
 private fun ShutterFloatingButton(
     isCapturing: Boolean,
+    sizeDp: Int = 74,
     onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
-            .size(74.dp)
+            .size(sizeDp.dp)
             .clip(CircleShape)
             .background(Color.Black.copy(alpha = 0.32f))
             .border(3.dp, Color.White, CircleShape)
@@ -566,11 +730,11 @@ private fun DualCamInfoDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "• Přední výřez (${currentShape.labelCz}) můžeš libovolně přetáhnout prstem včetně levého horního rohu.",
+                    text = "• Klepnutím kamkoliv do hledáčku okamžitě přeostříš a změříš expozici na vybraný bod.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Text(
-                    text = "• Kamery automaticky volí nejvyšší stabilní rozlišení a snímek se po stisku spouště ihned uloží do galerie bez zdržování.",
+                    text = "• Přední výřez (${currentShape.labelCz}) můžeš libovolně přetáhnout prstem a tlačítkem Galerie otevřeš vyfocené snímky.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Spacer(modifier = Modifier.height(6.dp))

@@ -11,7 +11,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 
 private val LightColors = lightColorScheme(
@@ -104,13 +106,162 @@ fun ShapeVectorIcon(
             }
             PipShapeType.HEART -> {
                 val path = buildHeartComposePath(w, h)
-                val shifted = androidx.compose.ui.graphics.Path().apply {
+                val shifted = Path().apply {
                     addPath(path, Offset(pad, pad))
                 }
                 drawPath(path = shifted, color = tint.copy(alpha = 0.22f))
                 drawPath(path = shifted, color = tint, style = Stroke(width = strokeWidth))
             }
         }
+    }
+}
+
+@Composable
+fun GalleryVectorIcon(
+    tint: Color,
+    hasBadge: Boolean,
+    badgeColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val stroke = size.minDimension * 0.095f
+        val pad = size.minDimension * 0.10f
+        val frameW = size.width - pad * 2f
+        val frameH = size.height - pad * 2f
+        val topLeft = Offset(pad, pad)
+        val corner = CornerRadius(frameW * 0.22f, frameW * 0.22f)
+
+        drawRoundRect(
+            color = tint.copy(alpha = 0.14f),
+            topLeft = topLeft,
+            size = Size(frameW, frameH),
+            cornerRadius = corner
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = topLeft,
+            size = Size(frameW, frameH),
+            cornerRadius = corner,
+            style = Stroke(width = stroke)
+        )
+
+        drawCircle(
+            color = tint,
+            radius = frameW * 0.11f,
+            center = Offset(pad + frameW * 0.32f, pad + frameH * 0.34f)
+        )
+
+        val mountainPath = Path().apply {
+            moveTo(pad + frameW * 0.14f, pad + frameH * 0.78f)
+            lineTo(pad + frameW * 0.42f, pad + frameH * 0.52f)
+            lineTo(pad + frameW * 0.60f, pad + frameH * 0.68f)
+            lineTo(pad + frameW * 0.76f, pad + frameH * 0.55f)
+            lineTo(pad + frameW * 0.88f, pad + frameH * 0.78f)
+        }
+        drawPath(
+            path = mountainPath,
+            color = tint,
+            style = Stroke(
+                width = stroke * 0.95f,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+
+        if (hasBadge) {
+            val badgeCenter = Offset(size.width - pad * 0.75f, pad * 0.75f)
+            drawCircle(
+                color = badgeColor,
+                radius = size.minDimension * 0.14f,
+                center = badgeCenter
+            )
+        }
+    }
+}
+
+@Composable
+fun FocusReticleVector(
+    tint: Color = Color(0xFFFFD43B),
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val stroke = size.minDimension * 0.055f
+        val arm = size.minDimension * 0.24f
+        val pad = stroke
+        val left = pad
+        val top = pad
+        val right = size.width - pad
+        val bottom = size.height - pad
+
+        // Rohové zaostřovací závorky
+        drawLine(tint, Offset(left, top), Offset(left + arm, top), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(left, top), Offset(left, top + arm), strokeWidth = stroke, cap = StrokeCap.Round)
+
+        drawLine(tint, Offset(right, top), Offset(right - arm, top), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(right, top), Offset(right, top + arm), strokeWidth = stroke, cap = StrokeCap.Round)
+
+        drawLine(tint, Offset(left, bottom), Offset(left + arm, bottom), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(left, bottom), Offset(left, bottom - arm), strokeWidth = stroke, cap = StrokeCap.Round)
+
+        drawLine(tint, Offset(right, bottom), Offset(right - arm, bottom), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(right, bottom), Offset(right, bottom - arm), strokeWidth = stroke, cap = StrokeCap.Round)
+
+        drawCircle(
+            color = tint.copy(alpha = 0.55f),
+            radius = size.minDimension * 0.16f,
+            center = center,
+            style = Stroke(width = stroke * 0.7f)
+        )
+        drawCircle(
+            color = tint,
+            radius = stroke * 0.85f,
+            center = center
+        )
+    }
+}
+
+@Composable
+fun ShareVectorIcon(
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val stroke = size.minDimension * 0.095f
+        val r = size.minDimension * 0.11f
+        val leftNode = Offset(size.width * 0.24f, size.height * 0.50f)
+        val topNode = Offset(size.width * 0.74f, size.height * 0.22f)
+        val bottomNode = Offset(size.width * 0.74f, size.height * 0.78f)
+
+        drawLine(tint, leftNode, topNode, strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, leftNode, bottomNode, strokeWidth = stroke, cap = StrokeCap.Round)
+        drawCircle(tint, radius = r, center = leftNode)
+        drawCircle(tint, radius = r, center = topNode)
+        drawCircle(tint, radius = r, center = bottomNode)
+    }
+}
+
+@Composable
+fun CloseVectorIcon(
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val stroke = size.minDimension * 0.11f
+        val pad = size.minDimension * 0.22f
+        drawLine(
+            color = tint,
+            start = Offset(pad, pad),
+            end = Offset(size.width - pad, size.height - pad),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(size.width - pad, pad),
+            end = Offset(pad, size.height - pad),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
     }
 }
 
@@ -195,7 +346,7 @@ fun SimulatedCameraBackdrop(
                 radius = size.minDimension * 0.11f,
                 center = Offset(size.width * 0.74f, size.height * 0.26f)
             )
-            val mountainBack = androidx.compose.ui.graphics.Path().apply {
+            val mountainBack = Path().apply {
                 moveTo(0f, size.height * 0.72f)
                 lineTo(size.width * 0.34f, size.height * 0.46f)
                 lineTo(size.width * 0.68f, size.height * 0.66f)
@@ -205,7 +356,7 @@ fun SimulatedCameraBackdrop(
                 close()
             }
             drawPath(mountainBack, color = Color(0xFF1E293B))
-            val mountainFront = androidx.compose.ui.graphics.Path().apply {
+            val mountainFront = Path().apply {
                 moveTo(0f, size.height * 0.80f)
                 lineTo(size.width * 0.52f, size.height * 0.56f)
                 lineTo(size.width, size.height * 0.78f)

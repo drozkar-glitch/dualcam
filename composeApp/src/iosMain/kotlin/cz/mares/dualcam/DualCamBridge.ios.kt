@@ -7,8 +7,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.readValue
 import kotlinx.cinterop.useContents
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import platform.AVFoundation.*
@@ -102,16 +106,23 @@ private class IosDualCamController : DualCamController {
     )
     override var currentZoomRatio by mutableStateOf(1f)
     override var maxSupportedZoom by mutableStateOf(5f)
+    override var hasCapturedPhoto by mutableStateOf(false)
+    override var isInAppPreviewOpen by mutableStateOf(false)
+
+    var lastCapturedImage by mutableStateOf<UIImage?>(null)
+        private set
 
     val backHostView = CameraPreviewHostView()
     val frontHostView = CameraPreviewHostView()
 
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var captureSession: AVCaptureSession? = null
     private var backDevice: AVCaptureDevice? = null
     private var backPhotoOutput: AVCapturePhotoOutput? = null
     private var frontPhotoOutput: AVCapturePhotoOutput? = null
     private val activeDelegates = mutableSetOf<PhotoCaptureDelegate>()
     private var desiredZoom: Float = 1f
+    private var focusSequence: Int = 0
     private var sessionConfigured = false
 
     private fun checkInitialPermission(): Boolean {
@@ -170,6 +181,97 @@ private class IosDualCamController : DualCamController {
     override fun setZoom(ratio: Float) {
         desiredZoom = ratio
         applyZoomToBackDevice()
+    }
+
+    override fun focusAt(normX: Float, normY: Float) {
+        val dev = backDevice ?: return
+        val clampedX = normX.coerceIn(0f, 1f).toDouble()
+        val clampedY = normY.coerceIn(0f, 1f).toDouble()
+
+        val (layerW, layerH) = backHostView.bounds.useContents { size.width to size.height }
+        val devicePoint = if (layerW > 1.0 && layerH > 1.0) {
+            val viewPt = CGPointMake(clampedX * layerW, clampedY * layerH)
+            backHostView.previewLayer.captureDevicePointOfInterestForPoint(viewPt)
+        } else {
+            CGPointMake(clampedX, clampedY)
+        }
+
+        if (dev.lockForConfiguration(null)) {
+            if (dev.focusPointOfInterestSupported) {
+                dev.focusPointOfInterest = devicePoint
+            }
+            if (dev.isFocusModeSupported(AVCaptureFocusModeAutoFocus)) {
+                dev.focusMode = AVCaptureFocusModeAutoFocus
+            } else if (dev.isFocusModeSupported(AVCaptureFocusModeContinuousAutoFocus)) {
+                dev.focusMode = AVCaptureFocusModeContinuousAutoFocus
+            }
+
+            if (dev.exposurePointOfInterestSupported) {
+                dev.exposurePointOfInterest = devicePoint
+            }
+            if (dev.isExposureModeSupported(AVCaptureExposureModeContinuousAutoExposure)) {
+                dev.exposureMode = AVCaptureExposureModeContinuousAutoExposure
+            } else if (dev.isExposureModeSupported(AVCaptureExposureModeAutoExpose)) {
+                dev.exposureMode = AVCaptureExposureModeAutoExpose
+            }
+            dev.subjectAreaChangeMonitoringEnabled = true
+            dev.unlockForConfiguration()
+        }
+
+        val currentSeq = ++focusSequence
+        mainScope.launch {
+            delay(3000)
+            if (currentSeq == focusSequence) {
+                enableContinuousAutoFocus(dev)
+            }
+        }
+    }
+
+    private fun enableContinuousAutoFocus(dev: AVCaptureDevice) {
+        if (dev.lockForConfiguration(null)) {
+            val centerPt = CGPointMake(0.5, 0.5)
+            if (dev.focusPointOfInterestSupported) {
+                dev.focusPointOfInterest = centerPt
+            }
+            if (dev.isFocusModeSupported(AVCaptureFocusModeContinuousAutoFocus)) {
+                dev.focusMode = AVCaptureFocusModeContinuousAutoFocus
+            }
+            if (dev.exposurePointOfInterestSupported) {
+                dev.exposurePointOfInterest = centerPt
+            }
+            if (dev.isExposureModeSupported(AVCaptureExposureModeContinuousAutoExposure)) {
+                dev.exposureMode = AVCaptureExposureModeContinuousAutoExposure
+            }
+            dev.unlockForConfiguration()
+        }
+    }
+
+    override fun openGallery(): String? {
+        return if (lastCapturedImage != null) {
+            isInAppPreviewOpen = true
+            null
+        } else {
+            "Vyfoť první snímek pro rychlý náhled"
+        }
+    }
+
+    override fun closeInAppPreview() {
+        isInAppPreviewOpen = false
+    }
+
+    override fun shareLastPhoto() {
+        val img = lastCapturedImage ?: return
+        val topVc = findTopViewController() ?: return
+        val activityVc = UIActivityViewController(
+            activityItems = listOf(img),
+            applicationActivities = null
+        )
+        activityVc.popoverPresentationController?.let { popover ->
+            popover.sourceView = topVc.view
+            val vw = topVc.view.bounds.useContents { size.width }
+            popover.sourceRect = CGRectMake((vw - 60.0).coerceAtLeast(16.0), 40.0, 1.0, 1.0)
+        }
+        topVc.presentViewController(activityVc, animated = true, completion = null)
     }
 
     private fun applyZoomToBackDevice() {
@@ -290,6 +392,7 @@ private class IosDualCamController : DualCamController {
         backPhotoOutput = bOut
         frontPhotoOutput = fOut
         runMode = CameraRunMode.CONCURRENT_DUAL
+        enableContinuousAutoFocus(backDev)
         applyZoomToBackDevice()
 
         dispatch_async(dispatch_get_global_queue(0L, 0uL)) {
@@ -325,6 +428,7 @@ private class IosDualCamController : DualCamController {
         backPhotoOutput = bOut
         frontPhotoOutput = null
         runMode = CameraRunMode.SEQUENTIAL_FALLBACK
+        enableContinuousAutoFocus(backDev)
         applyZoomToBackDevice()
 
         dispatch_async(dispatch_get_global_queue(0L, 0uL)) {
@@ -333,7 +437,8 @@ private class IosDualCamController : DualCamController {
         return true
     }
 
-    fun stopSession() {
+    fun releaseResources() {
+        mainScope.cancel()
         val s = captureSession ?: return
         if (s.running) {
             dispatch_async(dispatch_get_global_queue(0L, 0uL)) {
@@ -357,6 +462,13 @@ private class IosDualCamController : DualCamController {
             }
         }
 
+    private suspend fun recordCapturedIosPhoto(image: UIImage) {
+        withContext(Dispatchers.Main) {
+            lastCapturedImage = image
+            hasCapturedPhoto = true
+        }
+    }
+
     override suspend fun capturePhoto(spec: PipPlacementSpec): CaptureOutcome {
         return when (runMode) {
             CameraRunMode.CONCURRENT_DUAL -> {
@@ -371,6 +483,7 @@ private class IosDualCamController : DualCamController {
                     composeIosDualImage(backImg, frontImg, spec)
                 } ?: return CaptureOutcome(false, "Složení snímku selhalo")
 
+                recordCapturedIosPhoto(composed)
                 val saved = saveUiImageToPhotos(composed)
                 if (saved) CaptureOutcome(true, "Uloženo do fotogalerie")
                 else CaptureOutcome(false, "Povol ukládání fotek v nastavení")
@@ -379,11 +492,20 @@ private class IosDualCamController : DualCamController {
             CameraRunMode.SEQUENTIAL_FALLBACK -> {
                 val bOut = backPhotoOutput ?: return CaptureOutcome(false, "Kamera není připravená")
                 val backImg = captureFromOutput(bOut) ?: return CaptureOutcome(false, "Pořízení zadní fotky selhalo")
-                val frontImg = captureTemporaryFrontPhoto() ?: createSyntheticIosImage(isFront = true, isPortrait = spec.isPortrait)
+                val snappedFront = captureTemporaryFrontPhoto()
                 val composed = withContext(Dispatchers.Main) {
-                    composeIosDualImage(backImg, frontImg, spec)
+                    val validFront = snappedFront ?: createSyntheticIosImage(
+                        isFront = true,
+                        isPortrait = spec.isPortrait
+                    )
+                    if (validFront != null) {
+                        composeIosDualImage(backImg, validFront, spec)
+                    } else {
+                        null
+                    }
                 } ?: return CaptureOutcome(false, "Složení snímku selhalo")
 
+                recordCapturedIosPhoto(composed)
                 val saved = saveUiImageToPhotos(composed)
                 if (saved) CaptureOutcome(true, "Uloženo do fotogalerie")
                 else CaptureOutcome(false, "Povol ukládání fotek v nastavení")
@@ -400,6 +522,7 @@ private class IosDualCamController : DualCamController {
                     }
                 } ?: return CaptureOutcome(false, "Složení ukázky selhalo")
 
+                recordCapturedIosPhoto(composed)
                 val saved = saveUiImageToPhotos(composed)
                 if (saved) CaptureOutcome(true, "Ukázkový snímek uložen")
                 else CaptureOutcome(true, "Ukázkový snímek vytvořen")
@@ -439,6 +562,7 @@ private class IosDualCamController : DualCamController {
         single.removeInput(frontIn)
         previousInputs.forEach { if (single.canAddInput(it)) single.addInput(it) }
         single.commitConfiguration()
+        backDevice?.let { enableContinuousAutoFocus(it) }
         applyZoomToBackDevice()
         return captured
     }
@@ -467,7 +591,7 @@ actual fun rememberDualCamController(isPortrait: Boolean): DualCamController {
         }
         onDispose {
             center.removeObserver(observer)
-            controller.stopSession()
+            controller.releaseResources()
         }
     }
 
@@ -514,6 +638,55 @@ actual fun DualCamFrontPreview(
     } else {
         SimulatedCameraBackdrop(isFront = true, modifier = modifier)
     }
+}
+
+@Composable
+actual fun DualCamLastPhotoPreview(
+    controller: DualCamController,
+    modifier: Modifier
+) {
+    val iosCtrl = controller as? IosDualCamController
+    val img = iosCtrl?.lastCapturedImage
+    UIKitView(
+        factory = {
+            UIImageView(frame = CGRectZero.readValue()).apply {
+                contentMode = UIViewContentMode.UIViewContentModeScaleAspectFit
+                clipsToBounds = true
+                backgroundColor = UIColor.clearColor
+                image = img
+            }
+        },
+        modifier = modifier,
+        update = { view ->
+            view.image = img
+        }
+    )
+}
+
+private fun findTopViewController(): UIViewController? {
+    val scenes = UIApplication.sharedApplication.connectedScenes
+    var root: UIViewController? = null
+    for (scene in scenes) {
+        val windowScene = scene as? UIWindowScene ?: continue
+        for (w in windowScene.windows) {
+            val win = w as? UIWindow ?: continue
+            if (win.keyWindow && win.rootViewController != null) {
+                root = win.rootViewController
+                break
+            }
+        }
+        if (root != null) break
+        val fallbackWin = windowScene.windows.firstOrNull() as? UIWindow
+        if (fallbackWin?.rootViewController != null) {
+            root = fallbackWin.rootViewController
+            break
+        }
+    }
+    var top = root
+    while (top?.presentedViewController != null) {
+        top = top.presentedViewController
+    }
+    return top
 }
 
 private fun buildIosPipBezierPath(

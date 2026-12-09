@@ -9,10 +9,16 @@ interface DualCamController {
     val runMode: CameraRunMode
     val currentZoomRatio: Float
     val maxSupportedZoom: Float
+    val hasCapturedPhoto: Boolean
+    val isInAppPreviewOpen: Boolean
 
     fun requestPermission()
     fun openSystemSettings()
     fun setZoom(ratio: Float)
+    fun focusAt(normX: Float, normY: Float)
+    fun openGallery(): String?
+    fun closeInAppPreview()
+    fun shareLastPhoto()
     suspend fun capturePhoto(spec: PipPlacementSpec): CaptureOutcome
 }
 
@@ -29,5 +35,11 @@ expect fun DualCamBackPreview(
 expect fun DualCamFrontPreview(
     controller: DualCamController,
     shape: PipShapeType,
+    modifier: Modifier = Modifier
+)
+
+@Composable
+expect fun DualCamLastPhotoPreview(
+    controller: DualCamController,
     modifier: Modifier = Modifier
 )
