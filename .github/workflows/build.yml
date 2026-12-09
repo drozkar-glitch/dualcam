@@ -1,0 +1,1275 @@
+name: Build & Publish KMP (Android + iOS)
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths-ignore:
+      - "**.md"
+      - "**.html"
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+env:
+  APP_NAME: "dualcam"
+  BUNDLE_ID: "cz.mares.dualcam"
+  APP_VERSION: "1.0"
+  PUBLISH_TO_STORES: "false"
+  PUBLISH_GOOGLE: "false"
+  PUBLISH_IOS: "false"
+  PUBLISH_HUAWEI: "false"
+  PUBLISH_INTERNAL_ONLY: "false"
+  UPLOAD_GP_GRAPHICS: "false"
+  FORCE_REFRESH_SCREENSHOTS: "false"
+  BUILD_IOS: "true"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  GRADLE_OPTS: "-Djava.net.preferIPv4Stack=true -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.tentatives=6 -Dorg.gradle.internal.repository.initial.backoff=3000"
+jobs:
+  build-android:
+    name: Android Release (.apk & .aab)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up JDK 21 LTS
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+      - name: Detect Package Name and Prepare Build Number
+        run: |
+          BUILD_NUM=$(( ${GITHUB_RUN_NUMBER:-1} + 100 ))
+          echo "PROJECT_BUILD_NUMBER=${BUILD_NUM}" >> $GITHUB_ENV
+          if [ -f "composeApp/build.gradle.kts" ]; then
+            DETECTED_PKG=$(sed -n 's/.*applicationId[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' composeApp/build.gradle.kts | head -n 1 | tr -d '\r\n ')
+            if [ -n "$DETECTED_PKG" ]; then
+              echo "BUNDLE_ID=${DETECTED_PKG}" >> $GITHUB_ENV
+            fi
+          fi
+          if [ ! -f "gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            mkdir -p /tmp/gw_init
+            echo 'rootProject.name = "init"' > /tmp/gw_init/settings.gradle.kts
+            GW_VER=$(sed -n 's/.*gradle-\([0-9.]*\)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1); if [ -z "$GW_VER" ]; then if [ -f "androidApp/build.gradle.kts" ] || grep -q 'version "9\.' build.gradle.kts 2>/dev/null; then GW_VER="9.9.3"; else GW_VER="8.11.1"; fi; fi; cd /tmp/gw_init && gradle wrapper --gradle-version "$GW_VER" --no-daemon && cd - > /dev/null
+            cp -f /tmp/gw_init/gradlew . && cp -rf /tmp/gw_init/gradle .
+          fi
+          chmod +x gradlew
+      - name: Fetch Signing Keys from Private Vault (ios-keys)
+        env:
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          mkdir -p iosApp/signing
+          if [ -n "$VAULT_TOKEN" ]; then
+            if curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${OWNER}/ios-keys/contents/android_keystore_${APP_NAME}.b64" -o "iosApp/signing/android_keystore.b64" && \
+              curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${OWNER}/ios-keys/contents/android_keystore_${APP_NAME}.props" -o "iosApp/signing/android_keystore.props"; then
+              echo "✅ Nacten vlastni Android keystore pro projekt ${APP_NAME}."
+            else
+              for f in android_keystore.b64 android_keystore.props; do
+                curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+                  "https://api.github.com/repos/${OWNER}/ios-keys/contents/${f}" -o "iosApp/signing/${f}" || rm -f "iosApp/signing/${f}"
+              done
+              echo "✅ Nacten vychozi Android keystore z ios-keys."
+            fi
+            curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${OWNER}/ios-keys/contents/gplaykey.json.b64" -o "iosApp/signing/gplaykey.json.b64" || rm -f "iosApp/signing/gplaykey.json.b64"
+            curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${OWNER}/ios-keys/contents/store_google_huawei.py" -o "iosApp/signing/store_google_huawei.py" || rm -f "iosApp/signing/store_google_huawei.py"
+            for hf in huawei_key.json.b64 huaweikey.json.b64 agconnect_key.json.b64; do
+              if curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+                "https://api.github.com/repos/${OWNER}/ios-keys/contents/${hf}" -o "iosApp/signing/huawei_key.json.b64"; then break; fi
+            done
+          fi
+      - name: Prepare Android Signing Keystore
+        run: |
+          if [ -s "iosApp/signing/android_keystore.b64" ] && [ -s "iosApp/signing/android_keystore.props" ]; then
+            base64 --decode < iosApp/signing/android_keystore.b64 > /tmp/android_keystore.jks
+            echo "CM_KEYSTORE_PATH=/tmp/android_keystore.jks" >> $GITHUB_ENV
+            while IFS='=' read -r key val; do
+              key=$(echo "$key" | tr -d '\r\n ')
+              val=$(echo "$val" | tr -d '\r\n')
+              if [ -n "$key" ]; then export "${key}=${val}"; echo "${key}=${val}" >> $GITHUB_ENV; fi
+            done < iosApp/signing/android_keystore.props
+            DETECTED_ALIAS=$(keytool -J-Duser.language=en -list -v -keystore /tmp/android_keystore.jks -storepass "$CM_KEYSTORE_PASSWORD" 2>/dev/null | sed -n 's/^Alias name: //p' | head -n 1 | tr -d '\r\n ')
+            if [ -n "$DETECTED_ALIAS" ]; then echo "CM_KEY_ALIAS=$DETECTED_ALIAS" >> $GITHUB_ENV; fi
+          fi
+      - name: Ensure Android SDK & Latest Android CLI
+        run: |
+          python3 - << 'PYSDK'
+          import os, re, glob, shutil, hashlib, subprocess, urllib.request, xml.etree.ElementTree as ET
+          NL = chr(10)
+          sdk_dir = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '/usr/local/lib/android/sdk'
+          os.makedirs(sdk_dir, exist_ok=True)
+          subprocess.run(['sudo', 'chmod', '-R', 'a+rwX', sdk_dir], check=False)
+          open('local.properties', 'w', encoding='utf-8').write(f'sdk.dir={sdk_dir}' + NL)
+          lic_dir = os.path.join(sdk_dir, 'licenses')
+          os.makedirs(lic_dir, exist_ok=True)
+          repo_urls = []
+          for al in ['addons_list-6.xml', 'addons_list-5.xml', 'addons_list-4.xml']:
+              try:
+                  req = urllib.request.Request('https://dl.google.com/android/repository/' + al, headers={'User-Agent': 'Stavitel-SDK'})
+                  rx = ET.fromstring(urllib.request.urlopen(req, timeout=15).read())
+                  for el in rx.iter():
+                      if el.tag.endswith('url') and el.text and 'repository2' in el.text:
+                          u = el.text.strip()
+                          full_u = u if u.startswith('http') else ('https://dl.google.com/android/repository/' + u)
+                          if full_u not in repo_urls: repo_urls.append(full_u)
+              except Exception: pass
+          for fb in ['repository2-5.xml', 'repository2-4.xml', 'repository2-3.xml']:
+              fu = 'https://dl.google.com/android/repository/' + fb
+              if fu not in repo_urls: repo_urls.append(fu)
+          cmd_zips = []
+          for rurl in repo_urls:
+              try:
+                  req = urllib.request.Request(rurl, headers={'User-Agent': 'Stavitel-SDK'})
+                  root = ET.fromstring(urllib.request.urlopen(req, timeout=25).read())
+                  for el in root.iter():
+                      t = el.tag.split('}')[-1]
+                      if t == 'license' and el.attrib.get('id') and el.text:
+                          lid = el.attrib['id']
+                          h1 = hashlib.sha1(el.text.encode('utf-8')).hexdigest()
+                          lp = os.path.join(lic_dir, lid)
+                          cur = open(lp, 'r', encoding='utf-8', errors='ignore').read() if os.path.isfile(lp) else ''
+                          if h1 not in cur:
+                              with open(lp, 'a', encoding='utf-8') as lf: lf.write(NL + h1 + NL)
+                      elif t == 'url' and el.text and 'commandlinetools-linux' in el.text and el.text.strip().endswith('.zip'):
+                          cmd_zips.append(el.text.strip())
+              except Exception: pass
+          try:
+              subprocess.run(['bash', '-c', 'curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash'], capture_output=True, text=True, timeout=60)
+          except Exception: pass
+          home = os.path.expanduser('~')
+          cands_bin = [os.path.join(home, '.local/bin/android'), os.path.join(home, '.android/bin/android'), os.path.join(home, 'bin/android')] + glob.glob('/tmp/cmdtools_ext/**/android', recursive=True)
+          android_bin = next((c for c in cands_bin if os.path.isfile(c) and os.access(c, os.X_OK)), '')
+          if not android_bin and cmd_zips:
+              best_z = max(cmd_zips, key=lambda s: [int(n) for n in re.findall(r'\d+', s)] or [0])
+              dl_url = best_z if best_z.startswith('http') else ('https://dl.google.com/android/repository/' + best_z)
+              try:
+                  urllib.request.urlretrieve(dl_url, '/tmp/cmdtools_latest.zip')
+                  shutil.rmtree('/tmp/cmdtools_ext', ignore_errors=True)
+                  os.makedirs('/tmp/cmdtools_ext', exist_ok=True)
+                  subprocess.run(['unzip', '-q', '-o', '/tmp/cmdtools_latest.zip', '-d', '/tmp/cmdtools_ext'], check=True)
+                  for rd, _, fls in os.walk('/tmp/cmdtools_ext'):
+                      if 'android' in fls:
+                          android_bin = os.path.join(rd, 'android')
+                          os.chmod(android_bin, 0o755)
+                          break
+              except Exception: pass
+          if android_bin:
+              open('/tmp/android_cli_bin.txt', 'w', encoding='utf-8').write(android_bin)
+          gsrc = ''
+          for gp in ['androidApp/build.gradle.kts', 'composeApp/build.gradle.kts', 'app/build.gradle.kts']:
+              if os.path.isfile(gp): gsrc += NL + open(gp, 'r', encoding='utf-8').read()
+          req_plats = []
+          m_rel = re.search(r'release\s*\(\s*(\d+)\s*\)\s*\{[^}]*minorApiLevel\s*=\s*(\d+)', gsrc)
+          if m_rel: req_plats.append(f'{m_rel.group(1)}.{m_rel.group(2)}')
+          for m_cs in re.findall(r'compileSdk\s*=\s*(\d+)', gsrc):
+              req_plats.append(f'{m_cs}.0' if int(m_cs) >= 37 else m_cs)
+          if os.path.isfile('androidApp/build.gradle.kts') and '37.2' not in req_plats: req_plats.append('37.2')
+          if not req_plats: req_plats.append('36')
+          yes_in = ('y' + NL) * 60
+          for rp in dict.fromkeys(req_plats):
+              pdir = os.path.join(sdk_dir, 'platforms', f'android-{rp}')
+              if android_bin and not os.path.isdir(pdir):
+                  for tgt in [f'platforms/android-{rp}', f'platforms;android-{rp}']:
+                      if os.path.isdir(pdir): break
+                      try: subprocess.run([android_bin, f'--sdk={sdk_dir}', 'sdk', 'install', tgt], input=yes_in, capture_output=True, text=True, timeout=120)
+                      except Exception: pass
+          print('Pripravene Android SDK platformy:', ', '.join(req_plats))
+          PYSDK
+      - name: Build Android Release AAB and APK
+        run: |
+          AND_MOD="composeApp"
+          if [ -f "androidApp/build.gradle.kts" ]; then
+            AND_MOD="androidApp"
+          elif [ ! -f "composeApp/build.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            AND_MOD="app"
+          fi
+          echo "${AND_MOD}" > /tmp/stavitel_and_mod.txt
+          echo "Aktivni Android aplikacni modul: :${AND_MOD}"
+          if [ -f "${AND_MOD}/build.gradle.kts" ]; then
+            sed -i "s/versionName = \"[0-9.]*\\.\$ciBuildNumber\"/versionName = \"${APP_VERSION}.\$ciBuildNumber\"/g" ${AND_MOD}/build.gradle.kts || true
+            sed -i "s/versionName = \"[0-9.]*\\.\\\${ciBuildNumber}\"/versionName = \"${APP_VERSION}.\\\${ciBuildNumber}\"/g" ${AND_MOD}/build.gradle.kts || true
+          fi
+          for gw_try in 1 2 3; do
+            ./gradlew :${AND_MOD}:bundleRelease :${AND_MOD}:assembleRelease --no-daemon && break
+            if [ "$gw_try" -eq 3 ]; then exit 1; fi
+            echo "⚠️ Vypadek site (dl.google.com), opakuji Android build ($gw_try/3) za 15 s..."
+            sleep 15
+          done
+          VERSION_NAME="${APP_VERSION}.${PROJECT_BUILD_NUMBER}"
+          if [ "$AND_MOD" != "composeApp" ]; then
+            mkdir -p composeApp/build/outputs/bundle/release composeApp/build/outputs/apk/release
+            for f in "${AND_MOD}"/build/outputs/bundle/release/*.aab; do
+              [ -f "$f" ] && cp -f "$f" "composeApp/build/outputs/bundle/release/$(basename "$f" | sed "s/^${AND_MOD}-/composeApp-/")"
+            done
+            for f in "${AND_MOD}"/build/outputs/apk/release/*.apk; do
+              [ -f "$f" ] && cp -f "$f" "composeApp/build/outputs/apk/release/$(basename "$f" | sed "s/^${AND_MOD}-/composeApp-/")"
+            done
+          fi
+          mv composeApp/build/outputs/apk/release/composeApp-release.apk "composeApp/build/outputs/apk/release/${APP_NAME}-${VERSION_NAME}.apk"
+          mv composeApp/build/outputs/bundle/release/composeApp-release.aab "composeApp/build/outputs/bundle/release/${APP_NAME}-${VERSION_NAME}.aab"
+      - name: Android CLI Analyze, 16 KB & Preview Audit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_FULL: ${{ github.repository }}
+          RUN_CLI_PREVIEWS: "false"
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, io, glob, time, json, base64, shutil, zipfile, subprocess, urllib.request, urllib.parse
+          NL, LT, GT = chr(10), chr(60), chr(62)
+          sdk_dir = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '/usr/local/lib/android/sdk'
+          run_previews = (os.environ.get('RUN_CLI_PREVIEWS', 'true').lower() == 'true')
+          and_mod = open('/tmp/stavitel_and_mod.txt', 'r').read().strip() if os.path.isfile('/tmp/stavitel_and_mod.txt') else ('androidApp' if os.path.isfile('androidApp/build.gradle.kts') else 'composeApp')
+          prev_dir = os.path.abspath('composeApp/build/outputs/previews')
+          shutil.rmtree(prev_dir, ignore_errors=True)
+          os.makedirs(prev_dir, exist_ok=True)
+          aab_list = sorted(glob.glob('composeApp/build/outputs/bundle/release/*.aab'))
+          apk_list = sorted(glob.glob('composeApp/build/outputs/apk/release/*.apk'))
+          aab_path = aab_list[0] if aab_list else ''
+          apk_path = apk_list[0] if apk_list else ''
+          def fmt_mb(sz): return f'{sz / 1048576.0:.2f} MB ({sz:,} B)'
+          def parse_elf(raw):
+              if len(raw) < 64 or raw[:4] != bytes([127, 69, 76, 70]): return {'elf': False}
+              cls = raw[4]
+              end = 'little' if raw[5] == 1 else 'big'
+              aligns = []
+              if cls == 2:
+                  phoff, phent, phnum = int.from_bytes(raw[32:40], end), int.from_bytes(raw[54:56], end), int.from_bytes(raw[56:58], end)
+                  for i in range(phnum):
+                      o = phoff + i * phent
+                      if o + 56 <= len(raw) and int.from_bytes(raw[o:o+4], end) == 1: aligns.append(int.from_bytes(raw[o+48:o+56], end))
+              elif cls == 1:
+                  phoff, phent, phnum = int.from_bytes(raw[28:32], end), int.from_bytes(raw[42:44], end), int.from_bytes(raw[44:46], end)
+                  for i in range(phnum):
+                      o = phoff + i * phent
+                      if o + 32 <= len(raw) and int.from_bytes(raw[o:o+4], end) == 1: aligns.append(int.from_bytes(raw[o+28:o+32], end))
+              min_al = min(aligns) if aligns else 0
+              is64 = (cls == 2)
+              return {'elf': True, 'bits': 64 if is64 else 32, 'align': min_al, 'ok16k': (not is64) or (min_al >= 16384)}
+
+          rep = ['### 🛡️ Audit Android Release (16 KB, R8, Oprávnění & Google Android CLI)']
+          rep.append('RUN_ID: ' + os.environ.get('GITHUB_RUN_ID', ''))
+          rep.append('')
+          inline_previews, found_pngs, found_trees = [], [], []
+          if aab_path and os.path.isfile(aab_path):
+              so_rows, apk_issues, all_ok = [], [], True
+              rep.append('- **AAB balíček:** `' + os.path.basename(aab_path) + '` — **' + fmt_mb(os.path.getsize(aab_path)) + '**')
+              with zipfile.ZipFile(aab_path, 'r') as za:
+                  names = za.namelist()
+                  dex_f = [n for n in names if n.startswith('base/dex/') and n.endswith('.dex')]
+                  dex_b = sum(za.getinfo(n).file_size for n in dex_f)
+                  rep.append(f'- **DEX kód v AAB:** {len(dex_f)}x — {fmt_mb(dex_b)}')
+                  for n in sorted(names):
+                      if n.startswith('base/lib/') and n.endswith('.so'):
+                          parts = n.split('/')
+                          ed = parse_elf(za.read(n))
+                          if ed.get('elf'):
+                              al = ed['align']
+                              if not ed['ok16k']: all_ok = False
+                              so_rows.append(f'  - `{parts[2]}/{parts[-1]}` ({ed["bits"]}-bit): **{al // 1024} KB** — ' + ('✅ 16 KB OK' if ed['ok16k'] else '❌ JEN 4 KB!'))
+              if apk_path and os.path.isfile(apk_path):
+                  rep.append('- **APK balíček:** `' + os.path.basename(apk_path) + '` — **' + fmt_mb(os.path.getsize(apk_path)) + '**')
+                  with open(apk_path, 'rb') as fa, zipfile.ZipFile(apk_path, 'r') as zp:
+                      for zi in zp.infolist():
+                          if zi.filename.startswith('lib/') and zi.filename.endswith('.so') and zi.compress_type == 0:
+                              is64 = ('arm64-v8a' in zi.filename or 'x86_64' in zi.filename)
+                              fa.seek(zi.header_offset + 26)
+                              ln_b = fa.read(4)
+                              doff = zi.header_offset + 30 + int.from_bytes(ln_b[0:2], 'little') + int.from_bytes(ln_b[2:4], 'little')
+                              if is64 and (doff % 16384 != 0):
+                                  all_ok = False; apk_issues.append(f'  - `{zi.filename}`: ZIP offset {doff} není zarovnán na 16 KB')
+              rep.append('- **16 KB stránky paměti:** ' + (('🟢 VYHOVUJE (' + str(len(so_rows)) + ' .so knihoven)') if (all_ok and so_rows) else ('🟢 VYHOVUJE (čistý kód bez .so knihoven)' if all_ok else '🔴 NEVYHOVUJE!')))
+              rep.extend(so_rows); rep.extend(apk_issues)
+
+              abin = open('/tmp/android_cli_bin.txt', 'r').read().strip() if os.path.isfile('/tmp/android_cli_bin.txt') else ''
+              if abin and os.path.isfile(abin):
+                  try:
+                      an = subprocess.run([abin, f'--sdk={sdk_dir}', 'analyze', '--format=json', aab_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
+                      if an.returncode == 0 and an.stdout.strip():
+                          ad = json.loads(an.stdout.strip())
+                          r0 = (ad.get('results') or [{}])[0]
+                          bres = (r0.get('optimization') or {}).get('bundleAnalysisResult') or {}
+                          r8m = bres.get('r8DexMarkerMetadata') or {}
+                          r8j = bres.get('r8Json') or {}
+                          r8s = r8j.get('stats') or {}
+                          ainfo = (r0.get('basic') or {}).get('appInfo') or {}
+                          perms = [p.get('name', '') for p in (r0.get('permissions') or []) if p.get('name')]
+                          rep.append('')
+                          rep.append('#### 🔍 Výsledek `android analyze`:')
+                          rep.append(f'- **Identifikace:** `{ainfo.get("packageName", "?")}` • verze `{ainfo.get("versionName", "?")}` (`versionCode {ainfo.get("versionCode", "?")}`) • AGP `{bres.get("agpVersion", "?")}`')
+                          if r8m.get('r8Enabled'):
+                              sh_pct = round(float(r8s.get('shrinkingRatio', 0)) * 100, 1)
+                              ob_pct = round(float(r8s.get('obfuscationRatio', 0)) * 100, 1)
+                              rep.append(f'- **R8 Minifikace:** 🟢 **Zapnuto** (Full Mode: `{r8m.get("fullModeEnabled")}`, R8 `{r8j.get("version", "?")}`, redukce `{sh_pct} %`, obfuskace `{ob_pct} %`)')
+                          else:
+                              rep.append('- **R8 Minifikace:** ⚪ Vypnuto (pouze D8 kompilace)')
+                          ext_perms = [p for p in perms if not p.endswith('.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION')]
+                          if not ext_perms:
+                              rep.append('- **Oprávnění v AndroidManifest.xml:** 🟢 Žádná citlivá oprávnění (čistý manifest)')
+                          else:
+                              rep.append('- **Oprávnění v AndroidManifest.xml (' + str(len(ext_perms)) + 'x):** `' + '`, `'.join(ext_perms) + '`')
+                  except Exception as e_an:
+                      rep.append(f'- ⚠️ `android analyze` upozornění: `{e_an}`')
+
+                  rep.append('')
+                  if not run_previews:
+                      rep.append('#### 🎨 Náhledy `@Preview`: přeskočeno v režimu Publikace do obchodů (rychlá cesta)')
+                  else:
+                      has_prev_src = False
+                      for sroot in ['androidApp/src', 'composeApp/src', 'app/src']:
+                          if not os.path.isdir(sroot): continue
+                          for rd, _, fls in os.walk(sroot):
+                              for fn in fls:
+                                  if fn.endswith('.kt'):
+                                      try:
+                                          if '@Preview' in open(os.path.join(rd, fn), 'r', encoding='utf-8', errors='ignore').read():
+                                              has_prev_src = True; break
+                                      except Exception: pass
+                              if has_prev_src: break
+                          if has_prev_src: break
+                      if not has_prev_src:
+                          rep.append('#### 🎨 Náhledy `@Preview`: v projektu zatím nejsou žádné `@Preview` funkce')
+                      else:
+                          rep.append(f'#### 🎨 Google Android CLI `@Preview` render (`:{and_mod}` → PNG):')
+                          try:
+                              t_p0 = time.time()
+                              lr = subprocess.run([abin, f'--sdk={sdk_dir}', 'preview', 'list', '--all', '--format=json', f':{and_mod}'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                              fqns, labels_by_fqn = [], {}
+                              if lr.returncode == 0 and (lr.stdout or '').strip():
+                                  out_l = lr.stdout.strip()
+                                  dec = json.JSONDecoder()
+                                  for pos in range(len(out_l)):
+                                      if out_l[pos] == '{':
+                                          try:
+                                              lobj, _ = dec.raw_decode(out_l[pos:])
+                                              for pv in (lobj.get('previews') or []):
+                                                  mf = pv.get('methodFqn', '')
+                                                  if mf and mf not in fqns:
+                                                      fqns.append(mf)
+                                                      labels_by_fqn[mf] = pv.get('name') or mf.split('.')[-1]
+                                              break
+                                          except Exception: pass
+                              fqns = fqns[:6]
+                              if not fqns:
+                                  rep.append('- ℹ️ `android preview list` nenašel žádné bezparametrové `@Preview` funkce.')
+                              else:
+                                  rcmd = [abin, f'--sdk={sdk_dir}', 'preview', 'render', '--component-tree', '--format=json', f'--output={prev_dir}'] + [f'--fqn={f}' for f in fqns] + [f':{and_mod}']
+                                  rr = subprocess.run(rcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
+                                  subprocess.run([abin, f'--sdk={sdk_dir}', 'preview', 'release'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                                  dt_p = time.time() - t_p0
+                                  for rd, _, fls in os.walk(prev_dir):
+                                      for fn in sorted(fls):
+                                          fp = os.path.join(rd, fn)
+                                          if fn.lower().endswith('.png'): found_pngs.append(fp)
+                                          elif fn.lower().endswith('.json'): found_trees.append(fp)
+                                  rep.append(f'- **Vykresleno:** `{len(found_pngs)}` PNG snímků za `{dt_p:.1f} s` (exit `{rr.returncode}`)')
+                                  for idx_p, fp in enumerate(found_pngs[:6]):
+                                      raw_b = open(fp, 'rb').read()
+                                      w_px = int.from_bytes(raw_b[16:20], 'big') if len(raw_b) >= 24 and raw_b[:8] == b'\x89PNG\r\n\x1a\n' else 0
+                                      h_px = int.from_bytes(raw_b[20:24], 'big') if w_px else 0
+                                      dims = f'{w_px}x{h_px} px' if w_px else 'PNG'
+                                      kb_val = round(len(raw_b) / 1024.0, 1)
+                                      bn = os.path.basename(fp)
+                                      rep.append(f'  - `{bn}` — **{dims}**, {kb_val} KB')
+                                      d_uri = ''
+                                      try:
+                                          from PIL import Image
+                                          im = Image.open(io.BytesIO(raw_b)).convert('RGB')
+                                          im.thumbnail((420, 960))
+                                          jb_io = io.BytesIO()
+                                          im.save(jb_io, format='JPEG', quality=80, optimize=True)
+                                          jb = jb_io.getvalue()
+                                          if len(jb) > 0 and len(jb) <= 48000:
+                                              d_uri = 'data:image/jpeg;base64,' + base64.b64encode(jb).decode('ascii')
+                                      except Exception: pass
+                                      if not d_uri:
+                                          tmp_jp = f'/tmp/stavitel_pv_{idx_p}.jpg'
+                                          for conv_cmd in [
+                                              ['ffmpeg', '-y', '-loglevel', 'error', '-i', fp, '-vf', 'scale=420:-1', '-q:v', '6', tmp_jp],
+                                              ['convert', fp, '-resize', '420x', '-quality', '80', tmp_jp]
+                                          ]:
+                                              if os.path.isfile(tmp_jp): os.remove(tmp_jp)
+                                              try:
+                                                  subprocess.run(conv_cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                                                  if os.path.isfile(tmp_jp) and os.path.getsize(tmp_jp) > 0 and os.path.getsize(tmp_jp) <= 48000:
+                                                      d_uri = 'data:image/jpeg;base64,' + base64.b64encode(open(tmp_jp, 'rb').read()).decode('ascii')
+                                                      break
+                                              except Exception: pass
+                                      if not d_uri and len(raw_b) <= 65000:
+                                          d_uri = 'data:image/png;base64,' + base64.b64encode(raw_b).decode('ascii')
+                                      if d_uri:
+                                          lbl_short = bn.rsplit('_', 2)[0] if '_' in bn else bn
+                                          inline_previews.append({'name': bn, 'label': lbl_short, 'dims': dims, 'kb': kb_val, 'data_uri': d_uri})
+                          except Exception as e_pv:
+                              rep.append(f'- ⚠️ `android preview` upozornění: `{e_pv}`')
+
+          md = NL.join(rep) + NL
+          print(md)
+          open('composeApp/build/outputs/android_cli_report.md', 'w', encoding='utf-8').write(md)
+          sp = os.environ.get('GITHUB_STEP_SUMMARY', '')
+          if sp:
+              with open(sp, 'a', encoding='utf-8') as sf: sf.write(md)
+          gh_tok, repo_full = os.environ.get('GH_TOKEN', '').strip(), os.environ.get('REPO_FULL', '').strip()
+          if gh_tok and repo_full and aab_path:
+              def gh_api(url, method='GET', data=None, ctype='application/json'):
+                  h = {'Authorization': f'Bearer {gh_tok}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'Stavitel-AndroidCLI-Audit'}
+                  if data is not None: h['Content-Type'] = ctype
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      raw = r.read()
+                      return json.loads(raw.decode('utf-8')) if raw else {}
+              try:
+                  rel_body = md
+                  if inline_previews:
+                      marker = LT + '!--STAVITEL_PREVIEWS_JSON:' + json.dumps(inline_previews) + ':END_STAVITEL_PREVIEWS--' + GT
+                      if len(rel_body) + len(marker) < 118000:
+                          rel_body = rel_body + NL + marker
+                  rel = None
+                  try: rel = gh_api(f'https://api.github.com/repos/{repo_full}/releases/tags/diag-latest')
+                  except Exception: rel = None
+                  payload = json.dumps({'tag_name': 'diag-latest', 'name': 'Android CLI Audit & @Preview', 'body': rel_body, 'prerelease': True}).encode('utf-8')
+                  rel_obj = gh_api(f'https://api.github.com/repos/{repo_full}/releases/{rel["id"]}', method='PATCH', data=payload) if (rel and rel.get('id')) else gh_api(f'https://api.github.com/repos/{repo_full}/releases', method='POST', data=payload)
+                  rid = rel_obj.get('id') if isinstance(rel_obj, dict) else None
+                  if rid and (found_pngs or found_trees):
+                      for old_a in (rel_obj.get('assets') or []):
+                          if isinstance(old_a, dict) and old_a.get('id'):
+                              try: gh_api(f'https://api.github.com/repos/{repo_full}/releases/assets/{old_a["id"]}', method='DELETE')
+                              except Exception: pass
+                      for afp in (found_pngs + found_trees)[:10]:
+                          anm = os.path.basename(afp)
+                          ct = 'image/png' if anm.lower().endswith('.png') else 'application/json'
+                          gh_api(f'https://uploads.github.com/repos/{repo_full}/releases/{rid}/assets?name={urllib.parse.quote(anm)}', method='POST', data=open(afp, 'rb').read(), ctype=ct)
+              except Exception as e_gh: print('diag-latest warn:', e_gh)
+          PYEOF
+      - name: Upload Android Artifacts (.apk & .aab)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-Android-APK-AAB
+          path: |
+            composeApp/build/outputs/apk/release/*.apk
+            composeApp/build/outputs/bundle/release/*.aab
+      - name: Publish Android to Google Play & Huawei AppGallery
+        run: |
+          if [ "$PUBLISH_TO_STORES" != "true" ]; then
+            echo "ℹ️ Publikace do obchodu je vypnuta. Preskakuji Google Play."
+          elif [ -s "iosApp/signing/store_google_huawei.py" ]; then
+            pip3 install --quiet --break-system-packages google-api-python-client google-auth-httplib2 google-auth-oauthlib pyjwt cryptography requests Pillow resvg-py || pip3 install --quiet google-api-python-client google-auth-httplib2 google-auth-oauthlib pyjwt cryptography requests Pillow resvg-py || pip3 install --quiet --break-system-packages google-api-python-client google-auth-httplib2 google-auth-oauthlib pyjwt cryptography requests Pillow || pip3 install --quiet google-api-python-client google-auth-httplib2 google-auth-oauthlib pyjwt cryptography requests Pillow
+            python3 iosApp/signing/store_google_huawei.py
+          elif [ -s "iosApp/signing/gplaykey.json.b64" ]; then
+            base64 --decode < iosApp/signing/gplaykey.json.b64 > /tmp/gplay_key.json
+            pip3 install --quiet --break-system-packages google-api-python-client google-auth-httplib2 google-auth-oauthlib || pip3 install --quiet google-api-python-client google-auth-httplib2 google-auth-oauthlib
+            python3 - << 'EOF'
+          import os, time, socket
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+          from googleapiclient.errors import HttpError
+          socket.setdefaulttimeout(300)
+          package_name = os.environ.get("BUNDLE_ID")
+          build_num = os.environ.get("PROJECT_BUILD_NUMBER", "101")
+          app_name = os.environ.get("APP_NAME")
+          app_version = os.environ.get("APP_VERSION", "1.0")
+          aab_path = f"composeApp/build/outputs/bundle/release/{app_name}-{app_version}.{build_num}.aab"
+          def upload_to_gplay():
+              creds = service_account.Credentials.from_service_account_file("/tmp/gplay_key.json", scopes=["https://www.googleapis.com/auth/androidpublisher"])
+              service = build("androidpublisher", "v3", credentials=creds, cache_discovery=False)
+              edit_id = service.edits().insert(body={}, packageName=package_name).execute(num_retries=5)["id"]
+              media = MediaFileUpload(aab_path, mimetype="application/octet-stream", resumable=True)
+              version_code = service.edits().bundles().upload(editId=edit_id, packageName=package_name, media_body=media).execute(num_retries=5)["versionCode"]
+              def commit_edit(eid, is_draft=False):
+                  try:
+                      service.edits().commit(editId=eid, packageName=package_name).execute(num_retries=5)
+                      print(f"✅ VYSLEDEK GOOGLE PLAY: .aab ({app_version}.{build_num}) ulozen (draft={is_draft})!")
+                  except Exception as cerr:
+                      if "Only releases with status draft" in str(cerr): raise cerr
+                      service.edits().commit(editId=eid, packageName=package_name, changesNotSentForReview=True).execute(num_retries=5)
+                      print(f"✅ VYSLEDEK GOOGLE PLAY: .aab ({app_version}.{build_num}) ulozen (changesNotSentForReview=True)!")
+              try:
+                  service.edits().tracks().update(editId=edit_id, track="internal", packageName=package_name, body={"releases": [{"versionCodes": [str(version_code)], "status": "completed"}]}).execute(num_retries=5)
+                  commit_edit(edit_id, is_draft=False)
+              except Exception:
+                  service.edits().tracks().update(editId=edit_id, track="internal", packageName=package_name, body={"releases": [{"versionCodes": [str(version_code)], "status": "draft"}]}).execute(num_retries=5)
+                  commit_edit(edit_id, is_draft=True)
+          for attempt in range(1, 4):
+              try:
+                  upload_to_gplay()
+                  break
+              except HttpError as e:
+                  if e.resp.status == 404:
+                      print(f"⚠️ GOOGLE PLAY: Balicek '{package_name}' zatim v Google Play neexistuje (404).")
+                      break
+                  elif "already been used" in str(e) or "version code" in str(e).lower():
+                      print(f"✅ GOOGLE PLAY: Verze {build_num} uz je nahrana.")
+                      break
+                  elif attempt < 3: time.sleep(10)
+              except Exception as e:
+                  if attempt < 3: time.sleep(15)
+                  else: print(f"⚠️ GOOGLE PLAY: Nepodarilo se dokoncit zapis: {e}")
+          EOF
+          fi
+      - name: Publish Android APK to Huawei AppGallery
+        run: |
+          if [ "$PUBLISH_TO_STORES" != "true" ]; then
+            echo "ℹ️ Publikace do obchodu je vypnuta. Preskakuji Huawei AppGallery."
+          elif [ -s "iosApp/signing/store_google_huawei.py" ]; then
+            echo "✅ Huawei AppGallery uz bylo zpracovano spolecnym skriptem store_google_huawei.py."
+          elif [ -s "iosApp/signing/huawei_key.json.b64" ]; then
+            base64 --decode < iosApp/signing/huawei_key.json.b64 > /tmp/huawei_key.json
+            pip3 install --quiet --break-system-packages pyjwt cryptography requests || pip3 install --quiet pyjwt cryptography requests
+            python3 - << 'EOF'
+          import os, sys, json, time, jwt, requests
+          package_name = os.environ.get("BUNDLE_ID", "").strip()
+          build_num = os.environ.get("PROJECT_BUILD_NUMBER", "101").strip()
+          app_name = os.environ.get("APP_NAME", "").strip()
+          app_version = os.environ.get("APP_VERSION", "1.0").strip()
+          apk_path = f"composeApp/build/outputs/apk/release/{app_name}-{app_version}.{build_num}.apk"
+          KNOWN_APP_IDS = {"cz.taximares.radiopm": "119618129", "cz.mares.radiopm": "119618129"}
+          if not os.path.exists(apk_path): sys.exit(0)
+          try:
+              hk = json.load(open("/tmp/huawei_key.json", "r", encoding="utf-8"))
+              key_id, priv_key, sub_account = str(hk.get("key_id", "")).strip(), str(hk.get("private_key", "")).strip(), str(hk.get("sub_account", "")).strip()
+              token_uri = str(hk.get("token_uri", "https://connect-api.cloud.huawei.com/api/oauth2/v1/token")).strip()
+              base_agc = "https://connect-api.cloud.huawei.com/api"
+              now, candidates = int(time.time()), []
+              if sub_account and priv_key:
+                  for alg in ["PS256", "RS256"]:
+                      for aud_val in [token_uri, "https://oauth-login.cloud.huawei.com/oauth2/v3/token", "https://connect-api.cloud.huawei.com/api/oauth2/v1/token", "https://connect-api.cloud.huawei.com"]:
+                          try:
+                              tok = jwt.encode({"iss": sub_account, "aud": aud_val, "iat": now - 30, "exp": now + 3000}, priv_key, algorithm=alg, headers={"kid": key_id, "typ": "JWT", "alg": alg})
+                              if isinstance(tok, bytes): tok = tok.decode("utf-8")
+                              candidates.append((f"JWT-{alg}", {"Authorization": f"Bearer {tok}", "client_id": sub_account, "Content-Type": "application/json"}))
+                          except Exception: pass
+              if "client_secret" in hk or "key" in hk:
+                  c_sec, c_id = hk.get("client_secret") or hk.get("key"), hk.get("client_id") or sub_account
+                  tr = requests.post(f"{base_agc}/oauth2/v1/token", json={"grant_type": "client_credentials", "client_id": c_id, "client_secret": c_sec}, timeout=30)
+                  if tr.ok and tr.json().get("access_token"):
+                      candidates.insert(0, ("OAuth", {"Authorization": f"Bearer {tr.json()['access_token']}", "client_id": str(c_id), "Content-Type": "application/json"}))
+              working_headers, app_res, known_id = None, None, KNOWN_APP_IDS.get(package_name, "")
+              for label, hdrs in candidates:
+                  test_r = requests.get(f"{base_agc}/publish/v2/appid-list", params={"packageName": package_name}, headers=hdrs, timeout=30)
+                  if test_r.ok: working_headers, app_res = hdrs, test_r; break
+                  elif known_id:
+                      test_r2 = requests.get(f"{base_agc}/publish/v2/app-info", params={"appId": known_id}, headers=hdrs, timeout=30)
+                      if test_r2.ok: working_headers, app_res = hdrs, test_r2; break
+              if not working_headers: sys.exit(0)
+              huawei_app_id = ""
+              if app_res and app_res.ok and app_res.json().get("appids"):
+                  huawei_app_id = str(app_res.json()["appids"][0].get("value", ""))
+              if not huawei_app_id: huawei_app_id = known_id
+              if not huawei_app_id: sys.exit(0)
+              url_res = requests.get(f"{base_agc}/publish/v2/upload-url/for-obs", params={"appId": huawei_app_id, "fileName": os.path.basename(apk_path), "contentLength": os.path.getsize(apk_path)}, headers=working_headers, timeout=30)
+              if url_res.ok and url_res.json().get("urlInfo"):
+                  ui = url_res.json()["urlInfo"]
+                  with open(apk_path, "rb") as apk_f:
+                      up_r = requests.put(ui.get("url"), data=apk_f, headers=dict(ui.get("headers", {})), timeout=300)
+                  if up_r.ok:
+                      fi_r = requests.put(f"{base_agc}/publish/v2/app-file-info", params={"appId": huawei_app_id}, json={"fileType": 5, "files": [{"fileName": os.path.basename(apk_path), "fileDestUrl": ui.get("objectId", "")}]}, headers=working_headers, timeout=60)
+                      print(f"✅ HUAWEI APPGALLERY: Stav prirazeni APK ({fi_r.status_code}): {fi_r.text[:160]}")
+              else:
+                  u2 = requests.get(f"{base_agc}/publish/v2/upload-url", params={"appId": huawei_app_id, "suffix": "apk"}, headers=working_headers, timeout=30)
+                  if u2.ok and u2.json().get("uploadUrl"):
+                      u2d = u2.json()
+                      with open(apk_path, "rb") as apk_f:
+                          up2 = requests.post(u2d["uploadUrl"], files={"file": (os.path.basename(apk_path), apk_f, "application/octet-stream")}, data={"authCode": u2d.get("authCode", ""), "fileCount": "1"}, timeout=300)
+                      if up2.ok:
+                          flist = up2.json().get("result", {}).get("UploadFileRsp", {}).get("fileInfoList", [])
+                          if flist:
+                              durl = flist[0].get("fileDestUlr") or flist[0].get("fileDestUrl")
+                              requests.put(f"{base_agc}/publish/v2/app-file-info", params={"appId": huawei_app_id}, json={"fileType": 5, "files": [{"fileName": os.path.basename(apk_path), "fileDestUrl": durl}]}, headers=working_headers, timeout=60)
+          except Exception as e:
+              print(f"⚠️ HUAWEI APPGALLERY: {e}")
+          EOF
+          fi
+  build-ios:
+    name: iOS Release (.ipa & TestFlight)
+    runs-on: macos-latest
+    if: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up JDK 21 LTS
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+      - name: Fetch Signing Keys from Private Vault (ios-keys)
+        env:
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          mkdir -p iosApp/signing
+          if [ -n "$VAULT_TOKEN" ]; then
+            for f in ioskey.p12.b64 ioskey.pwd apple_api_key.p8.b64 apple_api_key.props gplaykey.json.b64 store_ios_asc.py; do
+              curl -sfL -H "Authorization: Bearer $VAULT_TOKEN" -H "Accept: application/vnd.github.raw" \
+                "https://api.github.com/repos/${OWNER}/ios-keys/contents/${f}" -o "iosApp/signing/${f}" || rm -f "iosApp/signing/${f}"
+            done
+          fi
+      - name: Build KMP iOS Framework, Convert Icons, Sign and Publish IPA
+        env:
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          if [ "$BUILD_IOS" != "true" ]; then exit 0; fi
+          export PATH="$HOME/Library/Python/3.9/bin:$HOME/Library/Python/3.11/bin:$HOME/Library/Python/3.12/bin:$HOME/Library/Python/3.13/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          BUILD_NUM=$(( ${GITHUB_RUN_NUMBER:-1} + 100 ))
+          export PROJECT_BUILD_NUMBER="${BUILD_NUM}"
+          python3 - << 'PYMACSDK'
+          import os, hashlib, urllib.request, xml.etree.ElementTree as ET
+          sdk_d = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or os.path.expanduser('~/Library/Android/sdk')
+          os.makedirs(os.path.join(sdk_d, 'licenses'), exist_ok=True)
+          open('local.properties', 'w', encoding='utf-8').write('sdk.dir=' + sdk_d + chr(10))
+          urls = ['https://dl.google.com/android/repository/repository2-4.xml', 'https://dl.google.com/android/repository/repository2-3.xml']
+          for al in ['addons_list-6.xml', 'addons_list-5.xml']:
+              try:
+                  rx = ET.fromstring(urllib.request.urlopen('https://dl.google.com/android/repository/' + al, timeout=15).read())
+                  for el in rx.iter():
+                      if el.tag.endswith('url') and el.text and 'repository2' in el.text:
+                          u = el.text.strip()
+                          urls.insert(0, u if u.startswith('http') else ('https://dl.google.com/android/repository/' + u))
+              except Exception: pass
+          for u in dict.fromkeys(urls):
+              try:
+                  rt = ET.fromstring(urllib.request.urlopen(u, timeout=20).read())
+                  for el in rt.iter():
+                      if el.tag.endswith('license') and el.attrib.get('id') and el.text:
+                          lp = os.path.join(sdk_d, 'licenses', el.attrib['id'])
+                          h1 = hashlib.sha1(el.text.encode('utf-8')).hexdigest()
+                          cur = open(lp, 'r', errors='ignore').read() if os.path.isfile(lp) else ''
+                          if h1 not in cur:
+                              with open(lp, 'a', encoding='utf-8') as f: f.write(chr(10) + h1 + chr(10))
+              except Exception: pass
+          PYMACSDK
+          if [ -f "composeApp/build.gradle.kts" ]; then
+            DETECTED_PKG=$(sed -n 's/.*applicationId[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' composeApp/build.gradle.kts | head -n 1 | tr -d '\r\n ')
+            if [ -n "$DETECTED_PKG" ]; then export BUNDLE_ID="$DETECTED_PKG"; echo "BUNDLE_ID=${DETECTED_PKG}" >> $GITHUB_ENV; fi
+          fi
+          INITIAL_APP_VERSION="$APP_VERSION"
+          if [ ! -f "gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            mkdir -p /tmp/gw_init
+            echo 'rootProject.name = "init"' > /tmp/gw_init/settings.gradle.kts
+            GW_VER=$(sed -n 's/.*gradle-\([0-9.]*\)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1); if [ -z "$GW_VER" ]; then if [ -f "androidApp/build.gradle.kts" ] || grep -q 'version "9\.' build.gradle.kts 2>/dev/null; then GW_VER="9.9.3"; else GW_VER="8.11.1"; fi; fi; cd /tmp/gw_init && gradle wrapper --gradle-version "$GW_VER" --no-daemon && cd - > /dev/null
+            cp -f /tmp/gw_init/gradlew . && cp -rf /tmp/gw_init/gradle .
+          fi
+          chmod +x gradlew
+          for gw_try in 1 2 3; do
+            ./gradlew :composeApp:linkReleaseFrameworkIosArm64 --no-daemon && break
+            if [ "$gw_try" -eq 3 ]; then exit 1; fi
+            echo "⚠️ Vypadek site (dl.google.com), opakuji iOS build ($gw_try/3) za 15 s..."
+            sleep 15
+          done
+          if ! command -v xcodegen &> /dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen; fi
+          pip3 install --quiet --break-system-packages Pillow resvg-py || pip3 install --quiet Pillow resvg-py || pip3 install --quiet --break-system-packages Pillow || pip3 install --quiet Pillow
+          python3 - << 'PYEOF'
+          import os, io, re, math, glob, json, shutil, subprocess
+          import xml.etree.ElementTree as ET
+          from PIL import Image, ImageDraw, ImageFont
+          O, C = chr(60), chr(62)
+          assets_dir = "iosApp/iosApp/Assets.xcassets"
+          icon_dir = os.path.join(assets_dir, "AppIcon.appiconset")
+          os.makedirs(icon_dir, exist_ok=True)
+          with open(os.path.join(assets_dir, "Contents.json"), "w") as f:
+              json.dump({"info": {"version": 1, "author": "xcode"}}, f, indent=2)
+          def is_detailed_icon(pil_img):
+              rgb = pil_img.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
+              ext = rgb.crop((260, 260, 764, 764)).getextrema()
+              return sum((hi - lo) for (lo, hi) in ext) >= 18
+          def flatten_icon(pil_img, bg_rgb=(15, 23, 42)):
+              rgba = pil_img.convert("RGBA").resize((1024, 1024), Image.Resampling.LANCZOS)
+              bg = Image.new("RGBA", (1024, 1024), bg_rgb + (255,))
+              return Image.alpha_composite(bg, rgba).convert("RGB")
+          ANDR_NS = "{http://schemas.android.com/apk/res/android}"
+          res_roots = [d for d in ["composeApp/src/androidMain/res", "app/src/main/res"] if os.path.isdir(d)]
+          color_map = {}
+          for rroot in res_roots:
+              for vxml in glob.glob(os.path.join(rroot, "values*", "*.xml")):
+                  try:
+                      for cel in ET.parse(vxml).getroot().findall(".//color"):
+                          if cel.attrib.get("name") and cel.text:
+                              color_map[cel.attrib["name"].strip()] = cel.text.strip()
+                  except Exception: pass
+          def ltag(el): return el.tag.split("}", 1)[-1] if "}" in el.tag else el.tag
+          def ga(el, name, default=None):
+              for k in (ANDR_NS + name, "android:" + name, name):
+                  if k in el.attrib: return el.attrib[k]
+              return default
+          def pnum(val, default=0.0):
+              if val is None: return default
+              m = re.match(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+))", str(val))
+              return float(m.group(1)) if m else default
+          def parse_col(raw, depth=0):
+              if not raw or depth > 6: return ("none", 0.0)
+              s = str(raw).strip()
+              if s.startswith("@color/"):
+                  cname = s.split("/", 1)[1]
+                  return parse_col(color_map[cname], depth + 1) if cname in color_map else ("#0F172A", 1.0)
+              if s == "@android:color/white": return ("#FFFFFF", 1.0)
+              if s == "@android:color/black": return ("#000000", 1.0)
+              if s == "@android:color/transparent": return ("none", 0.0)
+              if s.startswith("#"):
+                  h = s[1:]
+                  if len(h) == 3: return (f"#{h[0]*2}{h[1]*2}{h[2]*2}", 1.0)
+                  if len(h) == 4:
+                      a = int(h[0], 16) / 15.0
+                      return ("none", 0.0) if a == 0 else (f"#{h[1]*2}{h[2]*2}{h[3]*2}", a)
+                  if len(h) == 6: return (f"#{h}", 1.0)
+                  if len(h) == 8:
+                      a = int(h[0:2], 16) / 255.0
+                      return ("none", 0.0) if a == 0 else (f"#{h[2:8]}", a)
+              return ("none", 0.0)
+          def resolve_drawable(ref):
+              if not ref: return None
+              s = str(ref).strip()
+              if s.startswith(("@color/", "#", "@android:color/")): return ("color", s)
+              kind, name = s.lstrip("@").split("/", 1) if "/" in s else ("drawable", s)
+              subdirs = [f"{kind}-xxxhdpi", f"{kind}-xxhdpi", f"{kind}-xhdpi", f"{kind}-anydpi-v26", kind, "drawable-xxxhdpi", "drawable-anydpi-v26", "drawable", "mipmap-xxxhdpi", "mipmap-anydpi-v26", "mipmap"]
+              for rroot in res_roots:
+                  for sd in subdirs:
+                      for ext in (".xml", ".png", ".webp", ".jpg", ".jpeg"):
+                          cand = os.path.join(rroot, sd, name + ext)
+                          if os.path.isfile(cand): return ("xml" if ext == ".xml" else "raster", cand)
+              return None
+          def next_id(prefix, state):
+              state[0] += 1
+              return f"{prefix}_{state[0]}"
+          def grad_to_def(gel, state, shape_box=108.0, is_shape=False):
+              gid = next_id("grad", state)
+              gtype = (ga(gel, "type", "linear") or "linear").lower()
+              stops = []
+              for item in gel:
+                  if ltag(item) == "item":
+                      col, calpha = parse_col(ga(item, "color", "#FFFFFF"))
+                      stops.append((pnum(ga(item, "offset", "0"), 0.0), "#000000" if col == "none" else col, calpha))
+              if not stops:
+                  for pos, attr_n in [(0.0, "startColor"), (0.5, "centerColor"), (1.0, "endColor")]:
+                      rv = ga(gel, attr_n)
+                      if rv:
+                           cv, av = parse_col(rv)
+                           stops.append((pos, "#000000" if cv == "none" else cv, av))
+              if not stops: stops = [(0.0, "#1E293B", 1.0), (1.0, "#0F172A", 1.0)]
+              stop_tags = "".join(f'{O}stop offset="{off:.4f}" stop-color="{col}" stop-opacity="{a:.4f}"/{C}' for (off, col, a) in stops)
+              if gtype == "radial":
+                  cx, cy, rad = pnum(ga(gel, "centerX"), shape_box / 2.0), pnum(ga(gel, "centerY"), shape_box / 2.0), pnum(ga(gel, "gradientRadius"), shape_box * 0.7)
+                  if is_shape and cx <= 1.0 and cy <= 1.0: cx *= shape_box; cy *= shape_box
+                  return gid, f'{O}radialGradient id="{gid}" gradientUnits="userSpaceOnUse" cx="{cx}" cy="{cy}" r="{max(1.0, rad)}"{C}{stop_tags}{O}/radialGradient{C}'
+              if is_shape and ga(gel, "startX") is None:
+                  rad_a = math.radians(pnum(ga(gel, "angle", "0"), 0.0) % 360.0)
+                  return gid, f'{O}linearGradient id="{gid}" x1="{0.5 - 0.5*math.cos(rad_a):.4f}" y1="{0.5 + 0.5*math.sin(rad_a):.4f}" x2="{0.5 + 0.5*math.cos(rad_a):.4f}" y2="{0.5 - 0.5*math.sin(rad_a):.4f}"{C}{stop_tags}{O}/linearGradient{C}'
+              return gid, f'{O}linearGradient id="{gid}" gradientUnits="userSpaceOnUse" x1="{pnum(ga(gel, 'startX'), 0.0)}" y1="{pnum(ga(gel, 'startY'), 0.0)}" x2="{pnum(ga(gel, 'endX'), shape_box)}" y2="{pnum(ga(gel, 'endY'), shape_box)}"{C}{stop_tags}{O}/linearGradient{C}'
+          def walk_nodes(children, defs, state, tint_col=None):
+              out, idx, ch_list = [], 0, list(children)
+              while idx < len(ch_list):
+                  el = ch_list[idx]
+                  t = ltag(el)
+                  if t == "clip-path":
+                      pdata = " ".join(str(ga(el, "pathData", "")).split())
+                      if pdata:
+                          cid = next_id("cp", state)
+                          crule = "evenodd" if str(ga(el, "fillType", "nonZero")).lower() == "evenodd" else "nonzero"
+                          defs.append(f'{O}clipPath id="{cid}"{C}{O}path d="{pdata}" clip-rule="{crule}"/{C}{O}/clipPath{C}')
+                          out.append(f'{O}g clip-path="url(#{cid})"{C}{"".join(walk_nodes(ch_list[idx + 1:], defs, state, tint_col))}{O}/g{C}')
+                          break
+                  elif t == "group":
+                      tx, ty, px, py = pnum(ga(el, "translateX"), 0.0), pnum(ga(el, "translateY"), 0.0), pnum(ga(el, "pivotX"), 0.0), pnum(ga(el, "pivotY"), 0.0)
+                      rot, sx, sy = pnum(ga(el, "rotation"), 0.0), pnum(ga(el, "scaleX"), 1.0), pnum(ga(el, "scaleY"), 1.0)
+                      tparts = []
+                      if tx != 0.0 or ty != 0.0: tparts.append(f"translate({tx},{ty})")
+                      if rot != 0.0 or sx != 1.0 or sy != 1.0:
+                          if px != 0.0 or py != 0.0: tparts.append(f"translate({px},{py})")
+                          if rot != 0.0: tparts.append(f"rotate({rot})")
+                          if sx != 1.0 or sy != 1.0: tparts.append(f"scale({sx},{sy})")
+                          if px != 0.0 or py != 0.0: tparts.append(f"translate({-px},{-py})")
+                      tattr = f' transform="{" ".join(tparts)}"' if tparts else ""
+                      out.append(f'{O}g{tattr}{C}{"".join(walk_nodes(list(el), defs, state, tint_col))}{O}/g{C}')
+                  elif t == "path":
+                      pdata = " ".join(str(ga(el, "pathData", "")).split())
+                      if pdata:
+                          fill_val, fill_op, stroke_val, stroke_op = "none", 1.0, "none", 1.0
+                          for child in el:
+                              if ltag(child) == "attr":
+                                  aname = child.attrib.get("name", "")
+                                  gchild = next((x for x in child if ltag(x) == "gradient"), None)
+                                  if gchild is not None:
+                                      gid, gdef = grad_to_def(gchild, state)
+                                      defs.append(gdef)
+                                      if "fillColor" in aname: fill_val = f"url(#{gid})"
+                                      elif "strokeColor" in aname: stroke_val = f"url(#{gid})"
+                          if fill_val == "none" and ga(el, "fillColor"):
+                              c_hex, c_a = parse_col(ga(el, "fillColor"))
+                              fill_val, fill_op = (tint_col if (tint_col and c_hex != "none") else c_hex), c_a
+                          fill_op *= pnum(ga(el, "fillAlpha"), 1.0)
+                          if stroke_val == "none" and ga(el, "strokeColor"):
+                              stroke_val, stroke_op = parse_col(ga(el, "strokeColor"))
+                          stroke_op *= pnum(ga(el, "strokeAlpha"), 1.0)
+                          sw = pnum(ga(el, "strokeWidth"), 0.0)
+                          attrs = [f'd="{pdata}"', f'fill="{fill_val}"']
+                          if fill_val != "none" and fill_op < 0.999: attrs.append(f'fill-opacity="{max(0.0, min(1.0, fill_op)):.4f}"')
+                          if str(ga(el, "fillType", "nonZero")).lower() == "evenodd": attrs.append('fill-rule="evenodd"')
+                          if stroke_val != "none" and sw > 0.0:
+                              attrs.extend([f'stroke="{stroke_val}"', f'stroke-width="{sw}"'])
+                              if stroke_op < 0.999: attrs.append(f'stroke-opacity="{max(0.0, min(1.0, stroke_op)):.4f}"')
+                              if ga(el, "strokeLineCap") in ("butt", "round", "square"): attrs.append(f'stroke-linecap="{ga(el, 'strokeLineCap')}"')
+                              if ga(el, "strokeLineJoin") in ("miter", "round", "bevel"): attrs.append(f'stroke-linejoin="{ga(el, 'strokeLineJoin')}"')
+                          out.append(f'{O}path {" ".join(attrs)}/{C}')
+                  idx += 1
+              return out
+          def svg_to_rgba_1024(svg_text):
+              try:
+                  import resvg_py
+                  return Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg_text, width=1024, height=1024))).convert("RGBA")
+              except Exception: pass
+              svg_tmp, png_tmp = "/tmp/kmp_app_icon.svg", "/tmp/kmp_app_icon.png"
+              open(svg_tmp, "w", encoding="utf-8").write(svg_text)
+              rsvg_bin = shutil.which("rsvg-convert")
+              if not rsvg_bin:
+                  subprocess.run(["brew", "install", "librsvg"], env={**os.environ, "HOMEBREW_NO_AUTO_UPDATE": "1"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  rsvg_bin = shutil.which("rsvg-convert")
+              if rsvg_bin and subprocess.run([rsvg_bin, "-w", "1024", "-h", "1024", svg_tmp, "-o", png_tmp]).returncode == 0 and os.path.exists(png_tmp):
+                  return Image.open(png_tmp).convert("RGBA")
+              return None
+          def render_resolved_layer(resolved, adaptive_crop=True):
+              if not resolved: return None
+              kind, target = resolved
+              if kind == "color":
+                  chex, calpha = parse_col(target)
+                  if chex == "none": return Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+                  return Image.new("RGBA", (1024, 1024), (int(chex[1:3], 16), int(chex[3:5], 16), int(chex[5:7], 16), int(round(calpha * 255))))
+              if kind == "raster":
+                  im = Image.open(target).convert("RGBA")
+                  if adaptive_crop:
+                      w0, h0 = im.size
+                      im = im.crop((int(w0 * 12 / 108), int(h0 * 12 / 108), int(w0 * 96 / 108), int(h0 * 96 / 108)))
+                  return im.resize((1024, 1024), Image.Resampling.LANCZOS)
+              if kind == "xml":
+                  root = ET.parse(target).getroot()
+                  rt, state, defs = ltag(root), [0], []
+                  if rt == "shape":
+                      gel = next((x for x in root if ltag(x) == "gradient"), None)
+                      sel = next((x for x in root if ltag(x) == "solid"), None)
+                      fill_attr, fill_op = "#0F172A", 1.0
+                      if gel is not None:
+                          gid, gdef = grad_to_def(gel, state, 108.0, is_shape=True)
+                          defs.append(gdef); fill_attr = f"url(#{gid})"
+                      elif sel is not None:
+                          c_h, c_a = parse_col(ga(sel, "color", "#0F172A"))
+                          if c_h != "none": fill_attr, fill_op = c_h, c_a
+                      return svg_to_rgba_1024(f'{O}svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 108 108"{C}{O}defs{C}{"".join(defs)}{O}/defs{C}{O}rect x="0" y="0" width="108" height="108" fill="{fill_attr}" fill-opacity="{fill_op:.4f}"/{C}{O}/svg{C}')
+                  if rt == "vector":
+                      vw, vh = max(1.0, pnum(ga(root, "viewportWidth"), 108.0)), max(1.0, pnum(ga(root, "viewportHeight"), 108.0))
+                      raw_tint = ga(root, "tint")
+                      tint_hex = parse_col(raw_tint)[0] if raw_tint else None
+                      if tint_hex == "none": tint_hex = None
+                      body = walk_nodes(list(root), defs, state, tint_hex)
+                      if adaptive_crop:
+                          mx, my = vw * (12.0 / 108.0), vh * (12.0 / 108.0)
+                          vbox = f"{mx:.3f} {my:.3f} {vw - 2*mx:.3f} {vh - 2*my:.3f}"
+                      else: vbox = f"0 0 {vw} {vh}"
+                      return svg_to_rgba_1024(f'{O}svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="{vbox}"{C}{O}defs{C}{"".join(defs)}{O}/defs{C}{"".join(body)}{O}/svg{C}')
+                  if rt in ("adaptive-icon", "layer-list"):
+                      canvas = Image.new("RGBA", (1024, 1024), (15, 23, 42, 255))
+                      for item in root:
+                          if ltag(item) in ("background", "foreground", "item"):
+                              sub_im = render_resolved_layer(resolve_drawable(ga(item, "drawable")), adaptive_crop=(rt == "adaptive-icon"))
+                              if sub_im is not None: canvas = Image.alpha_composite(canvas, sub_im)
+                      return canvas
+              return None
+          def try_build_android_icon():
+              for rroot in res_roots:
+                  for rel_xml in ["mipmap-anydpi-v26/ic_launcher.xml", "mipmap-anydpi-v26/ic_launcher_round.xml", "drawable/ic_launcher.xml"]:
+                      xp = os.path.join(rroot, rel_xml)
+                      if os.path.isfile(xp):
+                          try:
+                              im = render_resolved_layer(("xml", xp), adaptive_crop=False)
+                              if im is not None and is_detailed_icon(flatten_icon(im)): return flatten_icon(im)
+                          except Exception: pass
+              fg_res = resolve_drawable("@drawable/ic_launcher_foreground") or resolve_drawable("@mipmap/ic_launcher_foreground")
+              if fg_res:
+                  bg_res = resolve_drawable("@drawable/ic_launcher_background") or resolve_drawable("@color/ic_launcher_background")
+                  try:
+                      canvas = Image.new("RGBA", (1024, 1024), (15, 23, 42, 255))
+                      bg_im = render_resolved_layer(bg_res, adaptive_crop=True) if bg_res else None
+                      if bg_im is not None: canvas = Image.alpha_composite(canvas, bg_im)
+                      fg_im = render_resolved_layer(fg_res, adaptive_crop=True)
+                      if fg_im is not None: canvas = Image.alpha_composite(canvas, fg_im)
+                      if is_detailed_icon(canvas.convert("RGB")): return canvas.convert("RGB")
+                  except Exception: pass
+              return None
+          base = None
+          gradle_icon = os.path.join(icon_dir, "app-icon-1024.png")
+          for hi_cand in ["composeApp/src/androidMain/ic_launcher-playstore.png", "app/src/main/ic_launcher-playstore.png", gradle_icon]:
+              if os.path.isfile(hi_cand) and os.path.getsize(hi_cand) > 1000:
+                  try:
+                      cand_im = flatten_icon(Image.open(hi_cand))
+                      if is_detailed_icon(cand_im): base = cand_im; print(f"✅ Pouzita 1024px ikona: {hi_cand}"); break
+                  except Exception: pass
+          if base is None:
+              base = try_build_android_icon()
+              if base is not None: print("✅ Automaticky vyrenderovana iOS ikona z Android XML zdroju!")
+          if base is None:
+              cands = [p for pat in ["composeApp/src/androidMain/res/mipmap-xxxhdpi/ic_launcher.*", "composeApp/src/androidMain/res/mipmap-xxhdpi/ic_launcher.*"] for p in glob.glob(pat) if p.lower().endswith((".png", ".webp", ".jpg", ".jpeg"))]
+              if cands:
+                  cand_im = flatten_icon(Image.open(max(cands, key=lambda p: os.path.getsize(p))))
+                  if is_detailed_icon(cand_im): base = cand_im
+          if base is None:
+              base = Image.new("RGB", (1024, 1024), (15, 23, 42))
+              draw = ImageDraw.Draw(base)
+              draw.rounded_rectangle([140, 140, 884, 884], radius=180, fill=(2, 132, 199), outline=(125, 211, 252), width=18)
+              words = re.findall(r"[A-Za-z0-9ÁČĎÉĚÍŇÓŘŠŤÚŮÝŽáčďéěíňóřšťúůýž]+", os.environ.get("APP_NAME", "PM").strip() or "PM")
+              initials = (words[0][0] + (words[1][0] if len(words) > 1 else (words[0][1] if len(words[0]) > 1 else ""))).upper()
+              fnt = ImageFont.load_default()
+              for fp in ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc"]:
+                  if os.path.exists(fp):
+                      try: fnt = ImageFont.truetype(fp, 360); break
+                      except Exception: pass
+              bb = draw.textbbox((0, 0), initials, font=fnt)
+              draw.text(((1024 - (bb[2] - bb[0])) / 2 - bb[0], (1024 - (bb[3] - bb[1])) / 2 - bb[1]), initials, fill=(255, 255, 255), font=fnt)
+          specs = [("iphone","20x20","2x",40),("iphone","20x20","3x",60),("iphone","29x29","2x",58),("iphone","29x29","3x",87),("iphone","40x40","2x",80),("iphone","40x40","3x",120),("iphone","60x60","2x",120),("iphone","60x60","3x",180),("ipad","20x20","1x",20),("ipad","20x20","2x",40),("ipad","29x29","1x",29),("ipad","29x29","2x",58),("ipad","40x40","1x",40),("ipad","40x40","2x",80),("ipad","76x76","1x",76),("ipad","76x76","2x",152),("ipad","83.5x83.5","2x",167),("ios-marketing","1024x1024","1x",1024)]
+          images_json = []
+          for idiom, size_str, scale, px in specs:
+              fname = f"icon_{idiom}_{size_str}_{scale}.png"
+              base.resize((px, px), Image.Resampling.LANCZOS).convert("RGB").save(os.path.join(icon_dir, fname), format="PNG")
+              images_json.append({"idiom": idiom, "size": size_str, "scale": scale, "filename": fname})
+          base.save(gradle_icon, format="PNG")
+          with open(os.path.join(icon_dir, "Contents.json"), "w") as f:
+              json.dump({"images": images_json, "info": {"version": 1, "author": "xcode"}}, f, indent=2)
+          print("✅ Vygenerovano vsech 18 velikosti iOS ikon.")
+          PYEOF
+          if [ -f "iosApp/iosApp/Info.plist" ]; then
+            plutil -replace CFBundleExecutable -string '$(EXECUTABLE_NAME)' iosApp/iosApp/Info.plist || true
+            plutil -replace CFBundleIdentifier -string '$(PRODUCT_BUNDLE_IDENTIFIER)' iosApp/iosApp/Info.plist || true
+            plutil -replace CFBundleName -string '$(PRODUCT_NAME)' iosApp/iosApp/Info.plist || true
+            plutil -replace CFBundlePackageType -string 'APPL' iosApp/iosApp/Info.plist || true
+            plutil -replace CFBundleShortVersionString -string '$(MARKETING_VERSION)' iosApp/iosApp/Info.plist || true
+            plutil -replace CFBundleVersion -string '$(CURRENT_PROJECT_VERSION)' iosApp/iosApp/Info.plist || true
+            plutil -replace CFBundleIconName -string 'AppIcon' iosApp/iosApp/Info.plist || true
+          fi
+          FW_PATH="$(pwd)/composeApp/build/bin/iosArm64/releaseFramework"
+          cat << EOF > iosApp/project.yml
+          name: iosApp
+          options:
+            xcodeVersion: "15.0"
+            bundleIdPrefix: cz.mares
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            iosApp:
+              type: application
+              platform: iOS
+              deploymentTarget: "15.0"
+              sources:
+                - path: iosApp
+                  excludes:
+                    - "signing/**"
+                    - "Info.plist"
+                    - "*.entitlements"
+              settings:
+                base:
+                  SWIFT_VERSION: "5.0"
+                  PRODUCT_NAME: "${APP_NAME}"
+                  PRODUCT_BUNDLE_IDENTIFIER: "${BUNDLE_ID}"
+                  MARKETING_VERSION: "${APP_VERSION}"
+                  CURRENT_PROJECT_VERSION: "${BUILD_NUM}"
+                  SDKROOT: iphoneos
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+                  GENERATE_INFOPLIST_FILE: NO
+                  INFOPLIST_FILE: iosApp/Info.plist
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  ENABLE_USER_SCRIPT_SANDBOXING: NO
+                  SWIFT_ENABLE_EXPLICIT_MODULES: NO
+                  FRAMEWORK_SEARCH_PATHS:
+                    - "\$(inherited)"
+                    - "${FW_PATH}"
+                  OTHER_LDFLAGS:
+                    - "\$(inherited)"
+                    - "-ObjC"
+                    - "-framework"
+                    - "ComposeApp"
+                    - "-lsqlite3"
+                  ENABLE_BITCODE: NO
+          schemes:
+            iosApp:
+              build:
+                targets:
+                  iosApp: all
+          EOF
+          cd iosApp && xcodegen generate && sed -i '' 's/objectVersion = [0-9]*;/objectVersion = 56;/g' iosApp.xcodeproj/project.pbxproj && cd ..
+          if [ ! -s "iosApp/signing/ioskey.p12.b64" ] || [ ! -s "iosApp/signing/apple_api_key.p8.b64" ]; then echo "❌ Chybi iOS klice v ios-keys!"; exit 1; fi
+          pip3 install --quiet --break-system-packages codemagic-cli-tools pyjwt cryptography requests || pip3 install --quiet codemagic-cli-tools pyjwt cryptography requests
+          base64 --decode < iosApp/signing/ioskey.p12.b64 > /tmp/certificate.p12
+          CERT_PWD=$(cat iosApp/signing/ioskey.pwd | tr -d '\r\n')
+          base64 --decode < iosApp/signing/apple_api_key.p8.b64 > /tmp/AuthKey.p8
+          while IFS='=' read -r key val; do
+            key=$(echo "$key" | tr -d '\r\n '); val=$(echo "$val" | tr -d '\r\n')
+            if [ -n "$key" ]; then export "${key}=${val}"; fi
+          done < iosApp/signing/apple_api_key.props
+          openssl pkcs12 -in /tmp/certificate.p12 -nocerts -nodes -passin pass:"$CERT_PWD" -out /tmp/cert_key_raw.pem || openssl pkcs12 -legacy -in /tmp/certificate.p12 -nocerts -nodes -passin pass:"$CERT_PWD" -out /tmp/cert_key_raw.pem
+          openssl pkey -in /tmp/cert_key_raw.pem -out /tmp/cert_key.pem
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --certificate-key=@file:/tmp/cert_key.pem --key-id "$APP_STORE_CONNECT_KEY_IDENTIFIER" --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" --private-key "@file:/tmp/AuthKey.p8" --create
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          for prof in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision; do
+            if [ -f "$prof" ]; then
+              cp -f "$prof" "$HOME/Library/MobileDevice/Provisioning Profiles/"
+              UUID=$(security cms -D -i "$prof" | plutil -extract UUID raw - 2>/dev/null || true)
+              if [ -n "$UUID" ]; then
+                cp -f "$prof" "$HOME/Library/MobileDevice/Provisioning Profiles/${UUID}.mobileprovision"
+                cp -f "$prof" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${UUID}.mobileprovision"
+              fi
+            fi
+          done
+          keychain add-certificates --certificate /tmp/certificate.p12 --certificate-password "$CERT_PWD"
+          xcode-project use-profiles --project "iosApp/iosApp.xcodeproj"
+          mkdir -p build/ios/xcarchive build/ios/ipa
+          xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Release -destination "generic/platform=iOS" -archivePath build/ios/xcarchive/iosApp.xcarchive archive COMPILER_INDEX_STORE_ENABLE=NO
+          xcodebuild -exportArchive -archivePath build/ios/xcarchive/iosApp.xcarchive -exportPath build/ios/ipa -exportOptionsPlist "$HOME/export_options.plist"
+          if [ "$PUBLISH_TO_STORES" = "true" ]; then
+            MAX_PUB_ATTEMPTS=5; PUB_ATTEMPT=1; APP_NOT_IN_ASC=0; UPLOAD_OK=0
+            while [ $PUB_ATTEMPT -le $MAX_PUB_ATTEMPTS ]; do
+              set +e
+              app-store-connect publish --path build/ios/ipa/*.ipa --key-id "$APP_STORE_CONNECT_KEY_IDENTIFIER" --issuer-id "$APP_STORE_CONNECT_ISSUER_ID" --private-key "@file:/tmp/AuthKey.p8" > /tmp/asc_publish.log 2>&1
+              PUB_EXIT=$?; set -e
+              if [ $PUB_EXIT -eq 0 ]; then UPLOAD_OK=1; echo "✅ TESTFLIGHT: .ipa (verze $APP_VERSION, build $BUILD_NUM) nahrana!"; break; fi
+              if grep -qE "Cannot determine the Apple ID from Bundle ID|No suitable application records were found" /tmp/asc_publish.log; then
+                echo "⚠️ Aplikace '$BUNDLE_ID' zatim neni v App Store Connect zalozena."; APP_NOT_IN_ASC=1; break
+              fi
+              if grep -qE "90062|90186|closed for new build submissions|must contain a higher version" /tmp/asc_publish.log; then
+                if [ $PUB_ATTEMPT -eq $MAX_PUB_ATTEMPTS ]; then cat /tmp/asc_publish.log; exit 1; fi
+                NEW_VER=$(python3 - << 'PYEOF'
+          import re, os
+          log_txt = open("/tmp/asc_publish.log", "r", errors="ignore").read()
+          cur = os.environ.get("APP_VERSION", "1.0").strip()
+          matches = re.findall(r"previously approved version \[([0-9.]+)\]|train version '([0-9.]+)'", log_txt)
+          base = cur
+          for g1, g2 in matches:
+              if g1 or g2: base = g1 or g2
+          def pv(s):
+              p = [int(x) for x in s.split(".") if x.isdigit()]
+              return p + [0]*(2 - len(p)) if len(p) < 2 else p
+          t = list(pv(base) if pv(base) >= pv(cur) else pv(cur))
+          t[-1] += 1
+          print(".".join(str(x) for x in t))
+          PYEOF
+                )
+                NEW_VER=$(echo "$NEW_VER" | tr -d '\r\n ')
+                export APP_VERSION="$NEW_VER"; echo "APP_VERSION=$NEW_VER" >> $GITHUB_ENV
+                plutil -replace ApplicationProperties.CFBundleShortVersionString -string "$NEW_VER" build/ios/xcarchive/iosApp.xcarchive/Info.plist || true
+                for app_plist in build/ios/xcarchive/iosApp.xcarchive/Products/Applications/*.app/Info.plist; do
+                  if [ -f "$app_plist" ]; then plutil -replace CFBundleShortVersionString -string "$NEW_VER" "$app_plist" || true; fi
+                done
+                rm -rf build/ios/ipa/*.ipa
+                xcodebuild -exportArchive -archivePath build/ios/xcarchive/iosApp.xcarchive -exportPath build/ios/ipa -exportOptionsPlist "$HOME/export_options.plist" > /dev/null 2>&1
+                PUB_ATTEMPT=$((PUB_ATTEMPT + 1))
+              elif grep -qiE "timed out|timeout|connection reset|connection aborted|500 internal|502 bad gateway|503 service|504 gateway|temporarily unavailable|network is unreachable|ssl|broken pipe" /tmp/asc_publish.log && [ $PUB_ATTEMPT -lt $MAX_PUB_ATTEMPTS ]; then
+                echo "⚠️ Vypadek Apple serveru pri nahravani IPA (pokus $PUB_ATTEMPT/$MAX_PUB_ATTEMPTS), opakuji za 20 s..."
+                sleep 20
+                PUB_ATTEMPT=$((PUB_ATTEMPT + 1))
+              else
+                cat /tmp/asc_publish.log; exit $PUB_EXIT
+              fi
+            done
+            if [ "$UPLOAD_OK" = "1" ] && [ "$APP_VERSION" != "$INITIAL_APP_VERSION" ] && [ -n "$VAULT_TOKEN" ]; then
+              python3 - << 'PYEOF'
+          import os, base64, requests, re
+          repo, token, new_ver = os.environ.get("REPO_FULL_NAME", "").strip(), os.environ.get("VAULT_TOKEN", "").strip(), os.environ.get("APP_VERSION", "").strip()
+          if repo and token and new_ver:
+              url = f"https://api.github.com/repos/{repo}/contents/.github/workflows/build.yml"
+              hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+              r = requests.get(url, headers=hdrs, timeout=30)
+              if r.ok:
+                  d = r.json(); raw = base64.b64decode(d["content"]).decode("utf-8")
+                  updated = re.sub(r'(APP_VERSION:\s*"[^"]*")', f'APP_VERSION: "{new_ver}"', raw)
+                  if updated != raw:
+                      requests.put(url, headers=hdrs, json={"message": f"Automaticka aktualizace hlavni verze na {new_ver} [skip ci]", "content": base64.b64encode(updated.encode("utf-8")).decode("utf-8"), "sha": d["sha"]}, timeout=30)
+          PYEOF
+            fi
+            if ( [ "$UPLOAD_OK" = "1" ] || [ "$APP_NOT_IN_ASC" = "1" ] ) && [ -s "iosApp/signing/store_ios_asc.py" ]; then
+              pip3 install --quiet --break-system-packages google-api-python-client google-auth-httplib2 google-auth-oauthlib pyjwt cryptography requests Pillow || pip3 install --quiet google-api-python-client google-auth-httplib2 google-auth-oauthlib pyjwt cryptography requests Pillow || true
+              UPLOAD_OK="$UPLOAD_OK" APP_NOT_IN_ASC="$APP_NOT_IN_ASC" python3 iosApp/signing/store_ios_asc.py
+            elif [ "$UPLOAD_OK" = "1" ] && [ "$APP_NOT_IN_ASC" = "0" ]; then
+              python3 - << 'PYEOF'
+          import os, sys, time, jwt, requests
+          key_id = os.environ.get("APP_STORE_CONNECT_KEY_IDENTIFIER", "").strip()
+          issuer_id = os.environ.get("APP_STORE_CONNECT_ISSUER_ID", "").strip()
+          bundle_id = os.environ.get("BUNDLE_ID", "").strip()
+          build_num = os.environ.get("PROJECT_BUILD_NUMBER", "101").strip()
+          app_ver = os.environ.get("APP_VERSION", "1.0").strip()
+          if not key_id or not issuer_id or not os.path.exists("/tmp/AuthKey.p8"): sys.exit(0)
+          private_key = open("/tmp/AuthKey.p8", "r").read()
+          def get_headers():
+              now = int(time.time())
+              tok = jwt.encode({"iss": issuer_id, "iat": now - 30, "exp": now + 1100, "aud": "appstoreconnect-v1"}, private_key, algorithm="ES256", headers={"kid": key_id, "typ": "JWT"})
+              return {"Authorization": f"Bearer {tok.decode('utf-8') if isinstance(tok, bytes) else tok}", "Content-Type": "application/json"}
+          base_url = "https://api.appstoreconnect.apple.com/v1"
+          _raw_session = requests.Session()
+          def _asc_retry_request(method, url, **kwargs):
+              kwargs["timeout"] = max(int(kwargs.get("timeout", 60) or 60), 60)
+              last_exc = None
+              for attempt in range(1, 5):
+                  if "headers" in kwargs and isinstance(kwargs["headers"], dict) and "Authorization" in kwargs["headers"]:
+                      kwargs["headers"] = get_headers()
+                  try:
+                      resp = _raw_session.request(method, url, **kwargs)
+                      if resp.status_code in (429, 500, 502, 503, 504) and attempt != 4:
+                          wait_s = 5 * attempt
+                          print(f"⚠️ Apple API HTTP {resp.status_code}, opakuji pokus {attempt}/4 za {wait_s} s...")
+                          time.sleep(wait_s)
+                          continue
+                      return resp
+                  except requests.exceptions.RequestException as exc:
+                      last_exc = exc
+                      if attempt != 4:
+                          wait_s = 5 * attempt
+                          print(f"⚠️ Vypadek spojeni s Apple API ({exc.__class__.__name__}), opakuji pokus {attempt}/4 za {wait_s} s...")
+                          time.sleep(wait_s)
+                      else:
+                          raise
+              raise last_exc
+          requests.get = lambda url, **kw: _asc_retry_request("GET", url, **kw)
+          requests.post = lambda url, **kw: _asc_retry_request("POST", url, **kw)
+          requests.patch = lambda url, **kw: _asc_retry_request("PATCH", url, **kw)
+          requests.delete = lambda url, **kw: _asc_retry_request("DELETE", url, **kw)
+          try:
+              r = requests.get(f"{base_url}/apps", params={"filter[bundleId]": bundle_id}, headers=get_headers(), timeout=30)
+              apps = r.json().get("data", []) if r.ok else []
+              if not apps: sys.exit(0)
+              app_id = apps[0]["id"]
+              def prepare_reusable_submissions():
+                  sr_u = requests.get(f"{base_url}/reviewSubmissions", params={"filter[app]": app_id, "filter[state]": "UNRESOLVED_ISSUES", "limit": 20}, headers=get_headers(), timeout=60)
+                  if sr_u.ok:
+                      for sub in sr_u.json().get("data", []):
+                          sid = sub["id"]
+                          ir = requests.get(f"{base_url}/reviewSubmissions/{sid}/items", headers=get_headers(), timeout=60)
+                          if ir.ok:
+                              for it in ir.json().get("data", []):
+                                  it_id = it["id"]
+                                  requests.delete(f"{base_url}/reviewSubmissionItems/{it_id}", headers=get_headers(), timeout=60)
+                          requests.patch(f"{base_url}/reviewSubmissions/{sid}", json={"data": {"type": "reviewSubmissions", "id": sid, "attributes": {"canceled": True}}}, headers=get_headers(), timeout=60)
+                  ready_ids = []
+                  sr_r = requests.get(f"{base_url}/reviewSubmissions", params={"filter[app]": app_id, "filter[state]": "READY_FOR_REVIEW", "limit": 20}, headers=get_headers(), timeout=60)
+                  if sr_r.ok:
+                      for sub in sr_r.json().get("data", []):
+                          plat = (sub.get("attributes") or {}).get("platform")
+                          if plat and plat != "IOS":
+                              continue
+                          sid = sub["id"]
+                          ir = requests.get(f"{base_url}/reviewSubmissions/{sid}/items", headers=get_headers(), timeout=60)
+                          if ir.ok:
+                              for it in ir.json().get("data", []):
+                                  it_id = it["id"]
+                                  requests.delete(f"{base_url}/reviewSubmissionItems/{it_id}", headers=get_headers(), timeout=60)
+                          ready_ids.append(sid)
+                  return ready_ids
+              ver_res = requests.get(f"{base_url}/apps/{app_id}/appStoreVersions", params={"filter[platform]": "IOS"}, headers=get_headers(), timeout=30)
+              versions = ver_res.json().get("data", []) if ver_res.ok else []
+              review_states = {"WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE", "PROCESSING_FOR_APP_STORE"}
+              for v in versions:
+                  st = v.get("attributes", {}).get("appStoreState") or v.get("attributes", {}).get("appVersionState") or ""
+                  if st in review_states:
+                      print(f"ℹ️ Verze {v.get('attributes', {}).get('versionString', '')} uz ceka na schvaleni ({st}).")
+                      sys.exit(0)
+              editable_states = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"}
+              target_version = next((v for v in versions if (v.get("attributes", {}).get("versionString") == app_ver or (v.get("attributes", {}).get("appStoreState") or v.get("attributes", {}).get("appVersionState") or "") in editable_states)), None)
+              if not target_version:
+                  cv_res = requests.post(f"{base_url}/appStoreVersions", json={"data": {"type": "appStoreVersions", "attributes": {"platform": "IOS", "versionString": app_ver}, "relationships": {"app": {"data": {"type": "apps", "id": app_id}}}}}, headers=get_headers(), timeout=30)
+                  if cv_res.ok: target_version = cv_res.json().get("data")
+                  else: sys.exit(0)
+              version_id = target_version["id"]
+              ver_str = target_version.get("attributes", {}).get("versionString", app_ver)
+              state = target_version.get("attributes", {}).get("appStoreState") or target_version.get("attributes", {}).get("appVersionState") or "PREPARE_FOR_SUBMISSION"
+              if state in editable_states and ver_str != app_ver:
+                  if requests.patch(f"{base_url}/appStoreVersions/{version_id}", json={"data": {"type": "appStoreVersions", "id": version_id, "attributes": {"versionString": app_ver}}}, headers=get_headers(), timeout=30).ok:
+                      ver_str = app_ver
+              loc_res = requests.get(f"{base_url}/appStoreVersions/{version_id}/appStoreVersionLocalizations", headers=get_headers(), timeout=30)
+              if loc_res.ok:
+                  for loc in loc_res.json().get("data", []):
+                      if not str(loc.get("attributes", {}).get("whatsNew") or "").strip() and ver_str != "1.0":
+                          requests.patch(f"{base_url}/appStoreVersionLocalizations/{loc['id']}", json={"data": {"type": "appStoreVersionLocalizations", "id": loc["id"], "attributes": {"whatsNew": "Oprava chyb, vylepšení vzhledu a zvýšení stability aplikace."}}}, headers=get_headers(), timeout=30)
+              valid_build_id = None
+              for _ in range(15):
+                  b_res = requests.get(f"{base_url}/builds", params={"filter[app]": app_id, "filter[version]": build_num}, headers=get_headers(), timeout=30)
+                  builds = b_res.json().get("data", []) if b_res.ok else []
+                  if builds and builds[0].get("attributes", {}).get("processingState") == "VALID":
+                      valid_build_id = builds[0]["id"]
+                      if builds[0].get("attributes", {}).get("usesNonExemptEncryption") is None:
+                          requests.patch(f"{base_url}/builds/{valid_build_id}", json={"data": {"type": "builds", "id": valid_build_id, "attributes": {"usesNonExemptEncryption": False}}}, headers=get_headers(), timeout=30)
+                      break
+                  time.sleep(15)
+              if valid_build_id:
+                  requests.patch(f"{base_url}/appStoreVersions/{version_id}/relationships/build", json={"data": {"type": "builds", "id": valid_build_id}}, headers=get_headers(), timeout=30)
+                  print(f"🔗 Build {build_num} prirazen k iOS verzi {ver_str}.")
+              tv_attrs = target_version.get("attributes") or {}
+              if tv_attrs.get("copyright") != "© 2026 Created by Pavel Mareš" or tv_attrs.get("releaseType") != "AFTER_APPROVAL":
+                  requests.patch(f"{base_url}/appStoreVersions/{version_id}", json={"data": {"type": "appStoreVersions", "id": version_id, "attributes": {"copyright": "© 2026 Created by Pavel Mareš", "releaseType": "AFTER_APPROVAL"}}}, headers=get_headers(), timeout=60)
+              ai_res = requests.get(f"{base_url}/apps/{app_id}/appInfos", headers=get_headers(), timeout=60)
+              if ai_res.ok:
+                  none_keys = ["alcoholTobaccoOrDrugUseOrReferences","contests","gamblingSimulated","gunsOrOtherWeapons","horrorOrFearThemes","matureOrSuggestiveThemes","medicalOrTreatmentInformation","profanityOrCrudeHumor","sexualContentGraphicAndNudity","sexualContentOrNudity","violenceCartoonOrFantasy","violenceRealistic","violenceRealisticProlongedGraphicOrSadistic"]
+                  bool_keys = ["gambling","unrestrictedWebAccess","lootBox","messagingAndChat","userGeneratedContent","advertising","parentalControls","ageAssurance","healthOrWellnessTopics","socialMedia","socialMediaAgeRestricted"]
+                  for ai in ai_res.json().get("data", []):
+                      ai_id = ai["id"]
+                      ar_res = requests.get(f"{base_url}/appInfos/{ai_id}/ageRatingDeclaration", headers=get_headers(), timeout=60)
+                      if ar_res.ok and ar_res.json().get("data"):
+                          ar_obj = ar_res.json()["data"]
+                          arid = ar_obj["id"]
+                          cur_ar = ar_obj.get("attributes") or {}
+                          diff_ar = {k: "NONE" for k in none_keys if k in cur_ar and cur_ar.get(k) != "NONE"}
+                          for bk in bool_keys:
+                              if bk in cur_ar and cur_ar.get(bk) is not False:
+                                  diff_ar[bk] = False
+                          if not diff_ar:
+                              break
+                          if requests.patch(f"{base_url}/ageRatingDeclarations/{arid}", json={"data": {"type": "ageRatingDeclarations", "id": arid, "attributes": diff_ar}}, headers=get_headers(), timeout=60).ok:
+                              break
+                          core_ar = {k: "NONE" for k in none_keys if k in cur_ar}
+                          core_ar["gambling"] = False
+                          core_ar["unrestrictedWebAccess"] = False
+                          if requests.patch(f"{base_url}/ageRatingDeclarations/{arid}", json={"data": {"type": "ageRatingDeclarations", "id": arid, "attributes": core_ar}}, headers=get_headers(), timeout=60).ok:
+                              for bk in bool_keys[2:]:
+                                  if cur_ar.get(bk) is not False:
+                                      requests.patch(f"{base_url}/ageRatingDeclarations/{arid}", json={"data": {"type": "ageRatingDeclarations", "id": arid, "attributes": {bk: False}}}, headers=get_headers(), timeout=60)
+                              break
+              rd_res = requests.get(f"{base_url}/appStoreVersions/{version_id}/appStoreReviewDetail", headers=get_headers(), timeout=60)
+              rd_attrs = {"contactFirstName": "Pavel", "contactLastName": "Mareš", "contactPhone": "+420606420002", "contactEmail": "drozkar@gmail.com", "demoAccountRequired": False}
+              if rd_res.ok and rd_res.json().get("data"):
+                  rd_obj = rd_res.json()["data"]
+                  rd_id = rd_obj["id"]
+                  cur_rd = rd_obj.get("attributes") or {}
+                  if any(cur_rd.get(k) != v for k, v in rd_attrs.items()):
+                      requests.patch(f"{base_url}/appStoreReviewDetails/{rd_id}", json={"data": {"type": "appStoreReviewDetails", "id": rd_id, "attributes": rd_attrs}}, headers=get_headers(), timeout=60)
+              else:
+                  requests.post(f"{base_url}/appStoreReviewDetails", json={"data": {"type": "appStoreReviewDetails", "attributes": rd_attrs, "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": version_id}}}}}, headers=get_headers(), timeout=60)
+              ready_sub_ids = prepare_reusable_submissions()
+              cand_sub_ids = list(ready_sub_ids)
+              if not cand_sub_ids:
+                  create_sub = requests.post(f"{base_url}/reviewSubmissions", json={"data": {"type": "reviewSubmissions", "attributes": {"platform": "IOS"}, "relationships": {"app": {"data": {"type": "apps", "id": app_id}}}}}, headers=get_headers(), timeout=60)
+                  if create_sub.ok:
+                      cand_sub_ids.append(create_sub.json()["data"]["id"])
+                  else:
+                      print(f"⚠️ APPLE APP STORE: Nelze zalozit reviewSubmission ({create_sub.status_code}): {create_sub.text[:300]}")
+              for sub_id in cand_sub_ids:
+                  add_item = requests.post(f"{base_url}/reviewSubmissionItems", json={"data": {"type": "reviewSubmissionItems", "relationships": {"reviewSubmission": {"data": {"type": "reviewSubmissions", "id": sub_id}}, "appStoreVersion": {"data": {"type": "appStoreVersions", "id": version_id}}}}}, headers=get_headers(), timeout=60)
+                  if add_item.ok:
+                      item_id = add_item.json()["data"]["id"]
+                      sub_patch = requests.patch(f"{base_url}/reviewSubmissions/{sub_id}", json={"data": {"type": "reviewSubmissions", "id": sub_id, "attributes": {"submitted": True}}}, headers=get_headers(), timeout=60)
+                      if sub_patch.ok:
+                          print(f"✅ APPLE APP STORE: Verze {ver_str} (build {build_num}) odeslana do Waiting for Review!")
+                      else:
+                          requests.delete(f"{base_url}/reviewSubmissionItems/{item_id}", headers=get_headers(), timeout=60)
+                          print(f"ℹ️ APPLE APP STORE: Build {build_num} je prirazen k verzi {ver_str}, Apple zatim zamitl odeslani ({sub_patch.status_code}): {sub_patch.text[:400]}")
+                      break
+          except Exception as e:
+              print(f"⚠️ Upozorneni pri komunikaci s App Store Connect: {e}")
+          PYEOF
+            fi
+          fi
+      - name: Upload iOS Artifact (.ipa)
+        if: env.BUILD_IOS == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-iOS-IPA
+          path: build/ios/ipa/*.ipa

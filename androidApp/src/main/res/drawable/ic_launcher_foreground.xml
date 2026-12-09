@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stin pod hlavnim 3D objektivem (v bezpecne zone 21..87) -->
+    <path
+        android:fillColor="#55000000"
+        android:pathData="M47,29 A22,22 0 1,1 46.99,29 Z" />
+    <!-- Vnejsi kovovy prstenec hlavniho objektivu -->
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M47,26 A22,22 0 1,1 46.99,26 Z" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M46.2,27.2 A20,20 0 1,1 46.19,27.2 Z" />
+    <!-- Vnitrni eloxovany tubus -->
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M47,30 A18,18 0 1,1 46.99,30 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M47,33 A15,15 0 1,1 46.99,33 Z" />
+    <!-- Safirova cocka -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M47,35.5 A12.5,12.5 0 1,1 46.99,35.5 Z" />
+    <path
+        android:fillColor="#1E1B4B"
+        android:pathData="M47,40 A8,8 0 1,1 46.99,40 Z" />
+    <!-- 3D odlesky skla hlavni cocky -->
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M41.5,39 A3.8,3.8 0 1,1 41.49,39 Z" />
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M40.2,40.5 A1.6,1.6 0 1,1 40.19,40.5 Z" />
+    <path
+        android:fillColor="#5538BDF8"
+        android:pathData="M52.5,51.5 A2.2,2.2 0 1,1 52.49,51.5 Z" />
+
+    <!-- Stin pod prednim PiP 3D objektivem -->
+    <path
+        android:fillColor="#66000000"
+        android:pathData="M69,56.5 A14,14 0 1,1 68.99,56.5 Z" />
+    <!-- Kovove pouzdro predni PiP kamery -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M69,54 A14,14 0 1,1 68.99,54 Z" />
+    <path
+        android:fillColor="#7C3AED"
+        android:pathData="M69,56.2 A11.8,11.8 0 1,1 68.99,56.2 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M69,59 A9,9 0 1,1 68.99,59 Z" />
+    <path
+        android:fillColor="#06B6D4"
+        android:pathData="M69,61.8 A6.2,6.2 0 1,1 68.99,61.8 Z" />
+    <path
+        android:fillColor="#083344"
+        android:pathData="M69,64.5 A3.5,3.5 0 1,1 68.99,64.5 Z" />
+    <!-- Odlesk predni PiP cocky -->
+    <path
+        android:fillColor="#D9FFFFFF"
+        android:pathData="M66.5,63.8 A1.8,1.8 0 1,1 66.49,63.8 Z" />
+</vector>
